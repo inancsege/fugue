@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -32,8 +34,11 @@ const (
 // New returns a fugue.Agent that calls Anthropic's Messages API.
 //
 // model is the Anthropic model identifier, e.g. "claude-sonnet-4-6".
-// At minimum, one of WithAPIKey or the ANTHROPIC_API_KEY environment
-// variable must provide credentials.
+// Credentials come from WithAPIKey or, without it, from where the SDK looks for
+// them: the ANTHROPIC_API_KEY environment variable first, and a profile that
+// "ant auth login" stored on this machine last. ANTHROPIC_BASE_URL sets another
+// host. Model requests go through http.DefaultClient; see WithClient to change
+// that.
 //
 // The agent is safe for concurrent use. The stop reason of each reply is in
 // its Message.Name: anything but "end_turn", "stop_sequence" or "tool_use"
@@ -55,9 +60,18 @@ func New(model string, opts ...Option) fugue.Agent {
 		cfg.maxSteps = defaultMaxSteps
 	}
 	if cfg.client == nil {
-		var clientOpts []option.RequestOption
-		if cfg.apiKey != "" {
-			clientOpts = append(clientOpts, option.WithAPIKey(cfg.apiKey))
+		// Without this the SDK would give each agent connections of its own.
+		clientOpts := []option.RequestOption{option.WithHTTPClient(http.DefaultClient)}
+		// The SDK would also send the API the program's trace context, with any
+		// baggage that is in it.
+		clientOpts = append(clientOpts, option.WithOpenTelemetryPropagation(false))
+		if cfg.apiKey != nil {
+			// Or the SDK would add the settings of a profile on disk, and send the
+			// key to the host that the profile names.
+			clientOpts = append(clientOpts, option.WithoutEnvironmentDefaults(), option.WithAPIKey(*cfg.apiKey))
+			if url := os.Getenv("ANTHROPIC_BASE_URL"); url != "" {
+				clientOpts = append(clientOpts, option.WithBaseURL(url))
+			}
 		}
 		c := sdk.NewClient(clientOpts...)
 		cfg.client = &c
@@ -73,7 +87,7 @@ func New(model string, opts ...Option) fugue.Agent {
 type Option func(*config)
 
 type config struct {
-	apiKey       string
+	apiKey       *string // nil if WithAPIKey was not used
 	systemPrompt string
 	maxTokens    int
 	temperature  *float64
@@ -86,8 +100,9 @@ type config struct {
 	onResponse   func(context.Context, *sdk.Message)
 }
 
-// WithAPIKey sets the API key. Overrides ANTHROPIC_API_KEY from the environment.
-func WithAPIKey(key string) Option { return func(c *config) { c.apiKey = key } }
+// WithAPIKey sets the API key. No other credentials are then looked for, not even
+// if key is empty: the API will refuse the request.
+func WithAPIKey(key string) Option { return func(c *config) { c.apiKey = &key } }
 
 // WithSystemPrompt sets the system prompt. Overrides any leading RoleSystem
 // messages in the input (which would otherwise be concatenated into the system
@@ -98,9 +113,9 @@ func WithSystemPrompt(prompt string) Option {
 
 // WithMaxTokens sets the maximum tokens to generate per model turn, thinking
 // included. Defaults to 16000. The SDK refuses values above about 21000 in
-// Invoke (8192 for Claude Opus 4 and dated Opus 4.1 models), because such a
-// reply could outlast an HTTP request; use Stream, or set a request timeout on
-// a client passed to WithClient.
+// Invoke (8192 for some model IDs of Claude Opus 4 and 4.1), because such a reply
+// could outlast an HTTP request; use Stream, or set a request timeout on a client
+// passed to WithClient.
 func WithMaxTokens(n int) Option { return func(c *config) { c.maxTokens = n } }
 
 // WithTemperature sets the sampling temperature. Unset uses the API default.
@@ -110,6 +125,13 @@ func WithTemperature(t float64) Option { return func(c *config) { c.temperature 
 // WithClient injects a custom *anthropic.Client — for tests, timeouts, retry
 // limits or custom transports. The client's own credentials are used, so
 // WithAPIKey then has no effect.
+//
+// Give a client that you create with a key option.WithoutEnvironmentDefaults()
+// too. Without it, a profile that "ant auth login" stored on the machine can send
+// the key and the conversation to another host, ANTHROPIC_AUTH_TOKEN can be sent
+// along with the key, and each client has connections of its own, so reuse it.
+// With it, ANTHROPIC_BASE_URL is ignored and requests go through
+// http.DefaultClient unless you add option.WithHTTPClient.
 func WithClient(client *sdk.Client) Option { return func(c *config) { c.client = client } }
 
 // WithHandoffPrompt sets the user message sent after a conversation that ends
@@ -164,7 +186,7 @@ func (a *agent) Invoke(ctx context.Context, in []fugue.Message) ([]fugue.Message
 		if err != nil {
 			return produced, err
 		}
-		turn, err := a.finishTurn(ctx, resp)
+		turn, err := a.finishTurn(ctx, resp, false)
 		if err != nil {
 			return produced, err
 		}
@@ -188,7 +210,9 @@ func (a *agent) Invoke(ctx context.Context, in []fugue.Message) ([]fugue.Message
 // every message produced so far, across tool turns; only the last frame of the
 // last turn has Done=true. Nothing is emitted while tools run.
 //
-// Until a turn is complete, the Arguments of its ToolCalls may be cut-off JSON.
+// If you run tools yourself, wait for the frame with Done=true. Until then the
+// Arguments of a ToolCall may be cut-off JSON, or {} in place of what the model
+// has yet to write or never finished.
 func (a *agent) Stream(ctx context.Context, in []fugue.Message) iter.Seq2[fugue.Event[[]fugue.Message], error] {
 	return func(yield func(fugue.Event[[]fugue.Message], error) bool) {
 		fail := func(err error) { yield(fugue.Event[[]fugue.Message]{}, err) }
@@ -200,7 +224,7 @@ func (a *agent) Stream(ctx context.Context, in []fugue.Message) iter.Seq2[fugue.
 		}
 		var produced []fugue.Message
 		for range a.cfg.maxSteps {
-			resp, err := a.streamTurn(ctx, params, func(partial fugue.Message) bool {
+			resp, cut, err := a.streamTurn(ctx, params, func(partial fugue.Message) bool {
 				return yield(fugue.Event[[]fugue.Message]{Delta: append(slices.Clip(produced), partial)}, nil)
 			})
 			if errors.Is(err, errConsumerStopped) {
@@ -210,7 +234,7 @@ func (a *agent) Stream(ctx context.Context, in []fugue.Message) iter.Seq2[fugue.
 				fail(err)
 				return
 			}
-			turn, err := a.finishTurn(ctx, resp)
+			turn, err := a.finishTurn(ctx, resp, cut)
 			if err != nil {
 				fail(err)
 				return
@@ -240,57 +264,66 @@ func (a *agent) Stream(ctx context.Context, in []fugue.Message) iter.Seq2[fugue.
 var errConsumerStopped = errors.New("anthropic: consumer stopped")
 
 // streamTurn streams one model turn, passing emit each partial message, and
-// returns the complete response.
-func (a *agent) streamTurn(ctx context.Context, params sdk.MessageNewParams, emit func(fugue.Message) bool) (*sdk.Message, error) {
+// returns the complete response. cut reports whether it has a tool call that the
+// model did not finish.
+func (a *agent) streamTurn(ctx context.Context, params sdk.MessageNewParams, emit func(fugue.Message) bool) (_ *sdk.Message, cut bool, _ error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream := a.cfg.client.Messages.NewStreaming(ctx, params)
 	defer stream.Close()
 
 	var resp sdk.Message
+	ended := map[int64]bool{} // the blocks that did
 	for stream.Next() {
 		event := stream.Current()
-		// At the end of a tool call that was cut off, the SDK fails to re-encode
-		// it. The stop reason is still to come, so leave this to finishTurn.
-		if err := resp.Accumulate(event); err != nil && !(strings.HasSuffix(event.Type, "_stop") && hasCutToolCall(&resp)) {
-			return nil, err
-		}
+		// When a block ends, the SDK puts {} in place of arguments that are not
+		// JSON, so look before it does. The error is left to finishTurn, because
+		// the stop reason is still to come.
 		switch event.Type {
+		case "message_start": // drops the blocks so far, if there are any
+			clear(ended)
+		case "content_block_stop":
+			ended[event.Index] = true
+			cut = cut || event.Index >= 0 && event.Index < int64(len(resp.Content)) && isCut(resp.Content[event.Index])
 		case "message_stop":
+			for i, block := range resp.Content {
+				cut = cut || isCut(block) || block.Type == "tool_use" && !ended[int64(i)]
+			}
+		}
+		if err := resp.Accumulate(event); err != nil {
+			return nil, false, err
+		}
+		if event.Type == "message_stop" {
 			// Complete, whatever the connection does next. HTTP/1.1 reuses it only
 			// if the body is read to its end, so do that, but don't wait long. (To
 			// Close here instead would race with the deferred one.)
 			defer time.AfterFunc(drainTimeout, cancel).Stop()
 			stream.Next()
-			return &resp, nil // the caller emits it
-		case "message_delta":
-			resp.StopDetails = event.Delta.StopDetails // Accumulate leaves this out
+			return &resp, cut, nil // the caller emits it
 		}
 		partial, err := fromAPIResponse(&resp)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !emit(partial) {
-			return nil, errConsumerStopped
+			return nil, false, errConsumerStopped
 		}
 	}
 	if err := stream.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return nil, fmt.Errorf("anthropic: stream ended before the message was complete: %w", io.ErrUnexpectedEOF)
+	return nil, false, fmt.Errorf("anthropic: stream ended before the message was complete: %w", io.ErrUnexpectedEOF)
 }
 
-// hasCutToolCall reports whether resp has a tool call whose arguments stop
-// short of being JSON.
-func hasCutToolCall(resp *sdk.Message) bool {
-	return slices.ContainsFunc(resp.Content, func(b sdk.ContentBlockUnion) bool {
-		return b.Type == "tool_use" && !json.Valid(b.Input)
-	})
+// isCut reports whether b is a tool call whose arguments stop short of being
+// JSON.
+func isCut(b sdk.ContentBlockUnion) bool {
+	return b.Type == "tool_use" && !json.Valid(b.Input)
 }
 
 // finishTurn reports a complete response to the hook and translates it,
-// refusing the ones that must not be acted on.
-func (a *agent) finishTurn(ctx context.Context, resp *sdk.Message) (fugue.Message, error) {
+// refusing the ones that must not be acted on. cut is as streamTurn returns it.
+func (a *agent) finishTurn(ctx context.Context, resp *sdk.Message, cut bool) (fugue.Message, error) {
 	if a.cfg.onResponse != nil {
 		a.cfg.onResponse(ctx, resp)
 	}
@@ -303,7 +336,7 @@ func (a *agent) finishTurn(ctx context.Context, resp *sdk.Message) (fugue.Messag
 	}
 	// Any other stop reason (max_tokens above all) means the model was cut off,
 	// and the arguments it had written so far may be truncated.
-	if len(turn.ToolCalls) > 0 && (resp.StopReason != sdk.StopReasonToolUse || hasCutToolCall(resp)) {
+	if len(turn.ToolCalls) > 0 && (resp.StopReason != sdk.StopReasonToolUse || cut) {
 		return fugue.Message{}, fmt.Errorf("anthropic: the model stopped with %q before its tool calls were complete", resp.StopReason)
 	}
 	return turn, nil

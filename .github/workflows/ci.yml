@@ -21,7 +21,10 @@ jobs:
       fail-fast: false
       matrix:
         module: [".", anthropic]
-        go: ["1.23.x", stable]
+        go: [stable]
+        include: # the oldest release each go.mod allows
+          - { module: ".", go: "1.23.x" }
+          - { module: anthropic, go: "1.24.x" }
     defaults:
       run:
         working-directory: ${{ matrix.module }}
