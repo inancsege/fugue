@@ -87,6 +87,8 @@ All agents run concurrently against the same input. Returns `out_0 + out_1 + out
 agent-index order (deterministic regardless of completion timing). **No input prefix** —
 Sequential builds the transcript, Parallel produces the payload. Fail-fast: the first
 non-nil error cancels sibling contexts, and `Parallel` returns once every agent has stopped.
+With one agent, `Parallel(a)` runs `a` directly: its errors are not wrapped in `*StageError`,
+and its panics are not recovered.
 
 ### Router — dispatch to one agent based on input
 
@@ -289,7 +291,9 @@ The combinators preserve streaming contracts in different ways:
   iteration.
 - **Parallel** is buffered: it runs `Invoke` then emits one terminal frame.
   Frames do not interleave (the order-preserving contract makes that
-  impossible without per-frame agent identification).
+  impossible without per-frame agent identification). The exception is one
+  agent: `Parallel(a)` runs `a` directly, so its frames pass through as they
+  arrive.
 
 ## Running in production
 
