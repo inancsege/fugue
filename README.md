@@ -1,8 +1,11 @@
 # fugue
 
+[![CI](https://github.com/inancsege/fugue/actions/workflows/ci.yml/badge.svg)](https://github.com/inancsege/fugue/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/inancsege/fugue.svg)](https://pkg.go.dev/github.com/inancsege/fugue)
+
 Multi-voice agent orchestration for Go. Code-first composition — no YAML, no Markdown, just Go.
 
-> **Status:** v0, operational with Anthropic. The core API is stable. Some pieces are still missing — the agent-as-tool primitive, more providers — but you can wire real multi-agent pipelines today.
+> **Status:** v0, operational with Anthropic. The API may still change before v1; the [changelog](CHANGELOG.md) lists what does. Some pieces are still missing — the agent-as-tool primitive, more providers — but you can wire real multi-agent pipelines today.
 
 ## Why fugue
 
@@ -13,6 +16,12 @@ exchange for a few extra lines at construction time. Orchestration composes like
 your code, not like a config file.
 
 ## Quickstart
+
+Needs Go 1.23 or later.
+
+```sh
+go get github.com/inancsege/fugue@latest github.com/inancsege/fugue/anthropic@latest
+```
 
 ```go
 import (
@@ -64,6 +73,10 @@ pipeline := fugue.Sequential(planner, critic, executor)
 Each stage receives `input + every prior stage's output`. Returns the full transcript
 (`input + out_0 + out_1 + ...`). This is the framework's transcript-builder.
 
+Nesting never repeats messages: `Sequential(x, Sequential(a, b))` gives the same transcript as
+`Sequential(x, a, b)`, and a `Sequential` inside `Parallel` contributes only what its stages
+produced.
+
 ### Parallel — fan out, collect outputs
 
 ```go
@@ -73,7 +86,7 @@ ensemble := fugue.Parallel(claude1, claude2, claude3)
 All agents run concurrently against the same input. Returns `out_0 + out_1 + out_2` in
 agent-index order (deterministic regardless of completion timing). **No input prefix** —
 Sequential builds the transcript, Parallel produces the payload. Fail-fast: the first
-non-nil error cancels sibling contexts.
+non-nil error cancels sibling contexts, and `Parallel` returns once every agent has stopped.
 
 ### Router — dispatch to one agent based on input
 
@@ -173,9 +186,18 @@ text turn. `Sequential` threads the trace into the next stage.
 | nested struct | `object` |
 | `*T` | same as `T`, not required |
 | `json.RawMessage` | `{}` (any JSON) |
+| `encoding.TextUnmarshaler` (`netip.Addr`, `uuid.UUID`, ...) | `string` |
+| own `MarshalJSON` and `UnmarshalJSON` | `string` if its zero value is written as one (`slog.Level`), `{}` if not (`big.Int`) or if fugue can't tell: describe the format in the `fugue` tag |
+
+A type with only an `UnmarshalJSON`, or one that reads `{}` but not what it writes
+for its zero value, is described by its Go type; make sure it accepts that. So is
+a tool's input type itself, always: if yours reads something else, as
+`structpb.Struct` does, put it in a field or use `RawTool`.
+
+Embedded structs are flattened into the parent, as `encoding/json` does.
 
 Tags:
-- `json:"name,omitempty"` — wire name; `omitempty` (or `*T`) marks not-required.
+- `json:"name,omitempty"` — wire name; `omitempty`, `omitzero` or `*T` marks not-required.
 - `fugue:"..."` — property description shown to the model.
 - `fugueEnum:"a,b,c"` — string enum (only on `string` fields).
 
@@ -187,7 +209,14 @@ including the field path — these are programming bugs, not runtime errors.
 
 - A tool fn returning `error` is *not* fatal. fugue feeds the error back to
   the model as `tool_result{is_error: true}` so it can retry, route, or
-  apologize. Tool panics are recovered with the same treatment.
+  apologize. Tool panics are recovered with the same treatment, and their stack
+  is logged through `log/slog`.
+- A call that lacks a required top-level argument is answered the same way,
+  without running the tool. Null counts as lacking, except where the schema is
+  `{}`. An input type with its own `UnmarshalJSON` decides for itself what it
+  requires.
+- A reply cut off mid-call (by `max_tokens`, say) is an error, and its tools
+  do not run: the arguments may be truncated.
 - Programming-bug errors (e.g. an `Out` type that can't be JSON-marshaled)
   bubble out of `Invoke` as transport errors.
 - If the model never stops requesting tools, the loop terminates with
@@ -236,7 +265,7 @@ for {
     if err != nil {
         return err
     }
-    if shouldStop(ev.Delta) {
+    if shouldStop(ev.Delta[len(in):]) { // a Sequential's frames begin with the input
         return nil // defer stop() releases the upstream stream
     }
 }
@@ -244,15 +273,55 @@ for {
 
 The combinators preserve streaming contracts in different ways:
 
-- **Sequential** forwards each stage's frames inline, flipping inner stages'
-  `Done` bits to false so only the very last frame of the final stage carries
-  `Done=true`.
+- **Sequential** emits a frame for each frame of each stage. Every `Delta` is
+  the transcript so far, and only the very last frame of the final stage
+  carries `Done=true`. That frame equals what `Invoke` returns.
 - **Router** forwards the chosen agent's frames verbatim — full per-token
   streaming through the router. `decide` runs lazily on the consumer's first
   iteration.
 - **Parallel** is buffered: it runs `Invoke` then emits one terminal frame.
   Frames do not interleave (the order-preserving contract makes that
   impossible without per-frame agent identification).
+
+## Running in production
+
+- **Set a deadline.** Pass a `ctx` with a timeout. Without one, `Invoke` waits up to the SDK's 10
+  minutes per request and `Stream` as long as the connection stays open. The SDK retries rate
+  limits and server errors twice; change that on a client passed to `anthropic.WithClient`.
+- **Track cost.** `anthropic.WithOnResponse` is called with every complete API response, including
+  each turn of a tool loop. Cached tokens are counted apart from `InputTokens`:
+
+  ```go
+  anthropic.WithOnResponse(func(ctx context.Context, r *sdk.Message) {
+      slog.InfoContext(ctx, "claude", "id", r.ID, "stop", r.StopReason,
+          "in", r.Usage.InputTokens, "out", r.Usage.OutputTokens,
+          "cache_read", r.Usage.CacheReadInputTokens, "cache_write", r.Usage.CacheCreationInputTokens)
+  })
+  ```
+
+- **Check for cut-off replies.** A reply without tool calls that hit `WithMaxTokens` (default 16000,
+  thinking included) is returned without an error, with `Message.Name == "max_tokens"`. Treat any
+  name but `end_turn`, `stop_sequence` and `tool_use` as an incomplete reply;
+  `model_context_window_exceeded` is another.
+- **Refusals are errors.** If the model declines, the agent fails with `anthropic.ErrRefusal`, so a
+  pipeline stops instead of passing nothing on. A stream cut off mid-reply fails for the same
+  reason, with `io.ErrUnexpectedEOF` or the connection's own error.
+- **Reach the rest of the API.** `anthropic.WithParams` edits the request directly, for thinking,
+  effort, prompt caching and other request settings without an option here. Server tools such as
+  web search don't work this way: the agent fails on reply blocks it has no type for.
+
+  ```go
+  anthropic.WithParams(func(p *sdk.MessageNewParams) {
+      p.CacheControl = sdk.NewCacheControlEphemeralParam()
+  })
+  ```
+
+- **Share agents freely.** Agents and combinators are safe for concurrent use as long as your own
+  tools, hooks and functions are.
+- **Know what each stage is sent.** In a `Sequential`, later stages receive a conversation that ends
+  with another agent's reply, which current Claude models reject. The adapter therefore adds a short
+  user message to the request (never to the transcript). Change it with
+  `anthropic.WithHandoffPrompt`.
 
 ## Providers
 
@@ -271,8 +340,9 @@ the providers you actually use.
   unknown key). Carries the failing key.
 - **`*ToolLoopError`** when a tool-use loop exceeds its step budget. Carries the
   step count.
+- **`anthropic.ErrRefusal`** when the model declines a request. Match it with `errors.Is`.
 
-All three work with `errors.As` to recover their typed values; `*StageError` and `*RouteError` also implement `Unwrap` (`*ToolLoopError` does not — there is no underlying cause).
+The three typed errors work with `errors.As` to recover their values; `*StageError` and `*RouteError` also implement `Unwrap` (`*ToolLoopError` does not — there is no underlying cause).
 
 ## License
 
