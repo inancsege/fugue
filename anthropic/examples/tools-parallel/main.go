@@ -3,6 +3,10 @@
 // both. fugue runs the tools concurrently when the model emits multiple
 // tool_use blocks in a single turn.
 //
+// Each tool prints when it starts and finishes. If both start before either
+// finishes, they ran together. If one finishes before the other starts, the
+// model asked for them in separate turns.
+//
 // Set ANTHROPIC_API_KEY and run:
 //
 //	go run ./examples/tools-parallel
@@ -21,6 +25,18 @@ import (
 	"github.com/inancsege/fugue/anthropic"
 )
 
+var start = time.Now()
+
+// logTool prints that a tool started, and returns a func that prints that it
+// finished.
+func logTool(name string) func() {
+	stamp := func(event string) {
+		fmt.Printf("%-11s %-8s at %v\n", name, event, time.Since(start).Round(time.Millisecond))
+	}
+	stamp("started")
+	return func() { stamp("finished") }
+}
+
 type SearchIn struct {
 	Query string `json:"query" fugue:"search query"`
 }
@@ -29,6 +45,7 @@ type SearchOut struct {
 }
 
 func search(_ context.Context, in SearchIn) (SearchOut, error) {
+	defer logTool("search")()
 	// Simulated latency to make parallel dispatch visible.
 	time.Sleep(200 * time.Millisecond)
 	return SearchOut{Hits: []string{"result for " + in.Query}}, nil
@@ -42,6 +59,7 @@ type WeatherOut struct {
 }
 
 func weather(_ context.Context, in WeatherIn) (WeatherOut, error) {
+	defer logTool("get_weather")()
 	time.Sleep(200 * time.Millisecond)
 	if in.City == "" {
 		return WeatherOut{}, fmt.Errorf("city is required")
@@ -63,7 +81,6 @@ func main() {
 		anthropic.WithMaxSteps(4),
 	)
 
-	start := time.Now()
 	out, err := agent.Invoke(context.Background(), []fugue.Message{{
 		Role:    fugue.RoleUser,
 		Content: []fugue.Part{fugue.Text{Text: "Search for 'go generics' AND tell me the weather in NYC."}},
