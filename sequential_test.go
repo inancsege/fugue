@@ -84,12 +84,61 @@ func TestSequential_PanicsOnZeroAgents(t *testing.T) {
 	Sequential()
 }
 
-func TestSequential_SingleAgentIsIdentity(t *testing.T) {
-	a := &fakeAgent{invokeOut: []Message{msg(RoleAssistant, "ok")}}
-	got := Sequential(a)
-	// The returned Agent must be a itself, not a one-stage wrapper.
-	if got != Agent(a) {
-		t.Errorf("Sequential(a) should return a directly; got a different Agent")
+func TestSequential_SingleAgentReturnsInputAndOutput(t *testing.T) {
+	a := &fakeAgent{
+		invokeOut: []Message{msg(RoleAssistant, "final")},
+		streamFrames: []Event[[]Message]{
+			{Delta: []Message{msg(RoleAssistant, "partial")}},
+			{Delta: []Message{msg(RoleAssistant, "final")}, Done: true},
+		},
+	}
+	in := []Message{msg(RoleUser, "q1"), msg(RoleAssistant, "a1"), msg(RoleUser, "q2")}
+	want := append(in[:len(in):len(in)], msg(RoleAssistant, "final"))
+
+	out, err := Sequential(a).Invoke(context.Background(), in)
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if !reflect.DeepEqual(out, want) {
+		t.Errorf("Invoke = %v, want %v", out, want)
+	}
+
+	var frames []Event[[]Message]
+	for ev, err := range Sequential(a).Stream(context.Background(), in) {
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		frames = append(frames, ev)
+	}
+	wantFrames := []Event[[]Message]{
+		{Delta: append(in[:len(in):len(in)], msg(RoleAssistant, "partial"))},
+		{Delta: want, Done: true},
+	}
+	if !reflect.DeepEqual(frames, wantFrames) {
+		t.Errorf("Stream frames = %v, want %v", frames, wantFrames)
+	}
+}
+
+func TestSequential_SingleAgentWrapsErrors(t *testing.T) {
+	boom := errors.New("boom")
+	in := []Message{msg(RoleUser, "hi")}
+	pipeline := Sequential(&fakeAgent{invokeErr: boom, streamErr: boom})
+
+	_, invokeErr := pipeline.Invoke(context.Background(), in)
+	var streamErr error
+	for _, err := range pipeline.Stream(context.Background(), in) {
+		streamErr = err
+	}
+
+	for name, err := range map[string]error{"Invoke": invokeErr, "Stream": streamErr} {
+		var se *StageError
+		if !errors.As(err, &se) {
+			t.Errorf("%s: expected *StageError, got %T: %v", name, err, err)
+			continue
+		}
+		if se.Index != 0 || !errors.Is(err, boom) || !reflect.DeepEqual(se.Partial, in) {
+			t.Errorf("%s: got %+v, want Index 0, Err boom, Partial %v", name, *se, in)
+		}
 	}
 }
 

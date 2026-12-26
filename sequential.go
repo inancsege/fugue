@@ -22,16 +22,12 @@ import (
 // frame equals what Invoke returns.
 //
 // Sequential panics if given no agents or a nil agent — both are programming
-// bugs. Sequential(a) returns a directly.
+// bugs.
 func Sequential(agents ...Agent) Agent {
 	if len(agents) == 0 {
 		panic("fugue: Sequential() requires at least one agent")
 	}
-	stages := nestAll("Sequential", agents)
-	if len(agents) == 1 {
-		return agents[0]
-	}
-	return &sequential{agents: stages}
+	return &sequential{agents: nestAll("Sequential", agents)}
 }
 
 type sequential struct {
