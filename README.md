@@ -17,7 +17,7 @@ your code, not like a config file.
 
 ## Quickstart
 
-Needs Go 1.23 or later.
+Needs Go 1.24 or later (1.23 for the core module alone).
 
 ```sh
 go get github.com/inancsege/fugue@latest github.com/inancsege/fugue/anthropic@latest
@@ -199,7 +199,7 @@ Embedded structs are flattened into the parent, as `encoding/json` does.
 Tags:
 - `json:"name,omitempty"` — wire name; `omitempty`, `omitzero` or `*T` marks not-required.
 - `fugue:"..."` — property description shown to the model.
-- `fugueEnum:"a,b,c"` — string enum (only on `string` fields).
+- `fugueEnum:"a,b,c"` — string enum (only on `string` fields). Calls with another value are refused.
 
 Unsupported types (channels, functions, `any`, `time.Time`, recursive structs,
 non-string map keys) panic at `fugue.Tool(...)` construction with a message
@@ -213,8 +213,12 @@ including the field path — these are programming bugs, not runtime errors.
   is logged through `log/slog`.
 - A call that lacks a required top-level argument is answered the same way,
   without running the tool. Null counts as lacking, except where the schema is
-  `{}`. An input type with its own `UnmarshalJSON` decides for itself what it
-  requires.
+  `{}`, and so does an empty string that the argument's enum does not list. An
+  input type with its own `UnmarshalJSON` decides for itself what it requires.
+- So is a call with a value that an enum in the tool's schema does not list,
+  however deep in the arguments. An empty string passes this check. A string
+  type with its own `UnmarshalText` or `UnmarshalJSON` decides for itself, and so
+  does a `RawTool`.
 - A reply cut off mid-call (by `max_tokens`, say) is an error, and its tools
   do not run: the arguments may be truncated.
 - Programming-bug errors (e.g. an `Out` type that can't be JSON-marshaled)
@@ -285,9 +289,21 @@ The combinators preserve streaming contracts in different ways:
 
 ## Running in production
 
-- **Set a deadline.** Pass a `ctx` with a timeout. Without one, `Invoke` waits up to the SDK's 10
-  minutes per request and `Stream` as long as the connection stays open. The SDK retries rate
-  limits and server errors twice; change that on a client passed to `anthropic.WithClient`.
+- **Set a deadline.** Pass a `ctx` with a timeout. Without one, `Invoke` can wait 30 minutes per model
+  turn, three attempts of 10 each, and `Stream` as long as the connection stays open. Both also wait
+  as long as a `Retry-After` header asks, without a limit. The SDK retries rate limits, server errors,
+  timeouts and dropped connections twice, but not a stream that has begun; change that on a client
+  passed to `anthropic.WithClient`.
+- **Store conversations as JSON.** `encoding/json` writes a `[]fugue.Message` and reads it back, so a
+  chat can go on after a restart. A role or content type that this version doesn't know is an error.
+  Tool arguments keep their meaning but not their spacing.
+- **Know where the key comes from.** `anthropic.WithAPIKey` is used as given, even if it is empty.
+  Without it, the SDK looks for `ANTHROPIC_API_KEY`, then other credentials in the environment, then a
+  profile that `ant auth login` stored on the machine, which can also name another host.
+- **Take care with a client of your own.** If you create one with a key for `anthropic.WithClient`, add
+  `option.WithoutEnvironmentDefaults()`. Otherwise that profile's host can receive the key and the
+  conversation, and an `ANTHROPIC_AUTH_TOKEN` can be sent along with the key. With that option, the
+  client ignores `ANTHROPIC_BASE_URL` too: use `option.WithBaseURL` instead.
 - **Track cost.** `anthropic.WithOnResponse` is called with every complete API response, including
   each turn of a tool loop. Cached tokens are counted apart from `InputTokens`:
 
@@ -299,6 +315,12 @@ The combinators preserve streaming contracts in different ways:
   })
   ```
 
+- **Trace calls.** The Anthropic SDK records an OpenTelemetry span for each API call, through the
+  tracer provider your program registers. Prompts and replies are left out unless you ask for them,
+  with `ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content` in the environment or
+  `option.WithOpenTelemetryTracesContentMode` on a client passed to `anthropic.WithClient`. Such a
+  client also sends trace context and baggage to the API if your program registers a propagator,
+  unless you add `option.WithOpenTelemetryPropagation(false)`; the agent's own client never does.
 - **Check for cut-off replies.** A reply without tool calls that hit `WithMaxTokens` (default 16000,
   thinking included) is returned without an error, with `Message.Name == "max_tokens"`. Treat any
   name but `end_turn`, `stop_sequence` and `tool_use` as an incomplete reply;
