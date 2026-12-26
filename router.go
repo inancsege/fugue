@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"maps"
 )
 
 // RouteFunc is the decision function for a Router. It receives the same
@@ -15,7 +16,9 @@ type RouteFunc func(ctx context.Context, in []Message) (string, error)
 // decide function. The chosen agent's output is returned unchanged (no input
 // prefix — Sequential is the transcript-builder).
 //
-// Router(nil, ...) and Router(_, nil/empty map) panic — both are programming bugs.
+// Router panics on a nil decide, on an empty routes map and on a nil agent —
+// all are programming bugs. The map is copied, so later changes to it have no
+// effect.
 //
 // If decide returns an error, or returns a key absent from routes, the error
 // is wrapped in *RouteError. The unknown-key case wraps [ErrNoRoute], so
@@ -37,7 +40,12 @@ func Router(decide RouteFunc, routes map[string]Agent) Agent {
 	if len(routes) == 0 {
 		panic("fugue: Router() requires at least one route")
 	}
-	return &router{decide: decide, routes: routes}
+	for key, a := range routes {
+		if a == nil {
+			panic(fmt.Sprintf("fugue: Router() agent for route %q is nil", key))
+		}
+	}
+	return &router{decide: decide, routes: maps.Clone(routes)}
 }
 
 type router struct {

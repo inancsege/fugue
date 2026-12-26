@@ -405,3 +405,25 @@ func TestRouter_StreamStopsOnConsumerCancel(t *testing.T) {
 		t.Errorf("expected to consume exactly 1 frame, consumed %d", count)
 	}
 }
+
+func TestRouter_IgnoresLaterChangesToRoutesMap(t *testing.T) {
+	routes := map[string]Agent{"k": say("original")}
+	r := Router(func(context.Context, []Message) (string, error) { return "k", nil }, routes)
+	delete(routes, "k")
+
+	out, err := r.Invoke(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if got := texts(out); got != "original" {
+		t.Errorf("Invoke = %q, want %q", got, "original")
+	}
+}
+
+func TestRouteError_ErrorSurvivesNilErr(t *testing.T) {
+	for _, e := range []*RouteError{{}, {Key: "k"}} {
+		if e.Error() == "" {
+			t.Error("Error() should describe the failure")
+		}
+	}
+}

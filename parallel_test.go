@@ -312,3 +312,18 @@ func TestParallel_StreamPropagatesInvokeError(t *testing.T) {
 		t.Errorf("errors.Is should find the underlying error")
 	}
 }
+
+// A recovered panic is only diagnosable if its stack is recorded somewhere.
+func TestParallel_LogsStackOfRecoveredPanic(t *testing.T) {
+	logs := captureLogs(t)
+	explodes := AgentFunc(func(context.Context, []Message) ([]Message, error) { panic("boom") })
+
+	if _, err := Parallel(explodes, say("ok")).Invoke(context.Background(), nil); err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, want := range []string{"boom", "parallel_test.go"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log should contain %q, got: %s", want, logs)
+		}
+	}
+}

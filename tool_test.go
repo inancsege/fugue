@@ -1,9 +1,12 @@
 package fugue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"math/big"
 	"strings"
 	"testing"
 )
@@ -11,7 +14,9 @@ import (
 func TestRawTool_HappyPath(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`)
 	tool := RawTool("search", "Search the corpus", schema, func(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
-		var in struct{ Q string `json:"q"` }
+		var in struct {
+			Q string `json:"q"`
+		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return nil, err
 		}
@@ -197,4 +202,103 @@ func TestTool_PanicsOnNonStructIn(t *testing.T) {
 	Tool("bad", "bad", func(_ context.Context, _ string) (searchOut, error) {
 		return searchOut{}, nil
 	})
+}
+
+// captureLogs redirects the default slog logger to a buffer for one test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func TestTool_LogsStackOfRecoveredPanic(t *testing.T) {
+	logs := captureLogs(t)
+	tool := Tool("explodes", "always panics", func(context.Context, struct{}) (struct{}, error) { panic("kaboom") })
+
+	_, isErr, err := tool.Invoke(context.Background(), json.RawMessage(`{}`))
+	if err != nil || !isErr {
+		t.Fatalf("isErr = %v, err = %v; want a model-visible failure", isErr, err)
+	}
+	for _, want := range []string{"explodes", "kaboom", "tool_test.go"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log should contain %q, got: %s", want, logs)
+		}
+	}
+}
+
+// The model can omit a required argument. The tool must not then run on a
+// silent zero value.
+func TestTool_MissingRequiredArgIsReportedToModel(t *testing.T) {
+	ran := false
+	tool := Tool("search", "search", func(context.Context, searchIn) (searchOut, error) {
+		ran = true
+		return searchOut{}, nil
+	})
+
+	out, isErr, err := tool.Invoke(context.Background(), json.RawMessage(`{"limit":3}`))
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if !isErr || !strings.Contains(string(out), "query") {
+		t.Errorf("isErr = %v, out = %q; want an error naming the missing argument", isErr, out)
+	}
+	if ran {
+		t.Error("tool ran without its required argument")
+	}
+}
+
+// The check must not refuse what encoding/json fills in, nor accept a null that
+// leaves the field at zero.
+func TestTool_RequiredArgsFollowEncodingJSON(t *testing.T) {
+	type in struct {
+		Query string          `json:"query"`
+		Extra json.RawMessage `json:"extra" fugue:"anything"`
+	}
+	typed := Tool("f", "f", func(context.Context, in) (struct{}, error) { return struct{}{}, nil })
+	twins := Tool("f", "f", func(context.Context, struct {
+		A string `json:"ID"`
+		B string `json:"id"`
+	}) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	ownFormat := Tool("f", "f", func(context.Context, struct{ N big.Int }) (struct{}, error) { return struct{}{}, nil })
+	ownDecoderPtr := Tool("f", "f", func(context.Context, *defaults) (struct{}, error) { return struct{}{}, nil })
+	ownDecoder := Tool("f", "f", func(context.Context, defaults) (struct{}, error) { return struct{}{}, nil })
+
+	for _, tc := range []struct {
+		name, args string
+		tool       ToolDef
+		want       string // the missing argument, if any
+	}{
+		{"another case", `{"QUERY":"x","extra":1}`, typed, ""},
+		{"null for any JSON", `{"query":"x","extra":null}`, typed, ""},
+		{"null for a string", `{"query":null,"extra":1}`, typed, "query"},
+		{"null for a type that decodes itself", `{"N":null}`, ownFormat, ""},
+		{"absent any JSON", `{"query":"x"}`, typed, "extra"},
+		{"input that sets its own defaults", `{}`, ownDecoder, ""},
+		{"pointer to such an input", `{}`, ownDecoderPtr, ""},
+		{"names that differ in case only", `{"id":"x"}`, twins, "ID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, isErr, err := tc.tool.Invoke(context.Background(), json.RawMessage(tc.args))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if isErr != (tc.want != "") || !strings.Contains(string(out), tc.want) {
+				t.Errorf("isErr = %v, out = %s; want missing argument %q", isErr, out, tc.want)
+			}
+		})
+	}
+}
+
+func TestTool_PanicsHelpfullyOnInterfaceIn(t *testing.T) {
+	defer func() {
+		if s, _ := recover().(string); !strings.Contains(s, "must be a struct") {
+			t.Errorf("panic = %q, want it to say the input must be a struct", s)
+		}
+	}()
+	Tool("t", "d", func(context.Context, any) (struct{}, error) { return struct{}{}, nil })
 }

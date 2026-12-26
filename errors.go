@@ -1,9 +1,19 @@
 package fugue
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 )
+
+// logPanic records a recovered panic with its stack. The caller also reports
+// the panic as an error, but an error has no room for the stack, and without
+// it a production panic cannot be traced. Call it from the deferred recover.
+func logPanic(ctx context.Context, where string, r any) {
+	slog.ErrorContext(ctx, "fugue: recovered panic", "in", where, "panic", r, "stack", string(debug.Stack()))
+}
 
 // ErrNoRoute is the sentinel that wraps a Router's "decide returned a key
 // absent from the routes map" condition. It is exposed inside the *RouteError
@@ -13,13 +23,12 @@ var ErrNoRoute = errors.New("no route")
 
 // StageError reports which stage of a combinator failed.
 //
-// Returned by Sequential (and later Parallel/Router) when an underlying agent
-// fails. Use errors.As to recover the index and any partial transcript
-// produced before the failing stage ran.
+// Returned by Sequential and Parallel when an underlying agent fails. Use
+// errors.As to recover the index and Partial.
 type StageError struct {
 	Index   int       // 0-based position in the combinator
 	Err     error     // the underlying error
-	Partial []Message // transcript accumulated before the failing stage ran (may be nil)
+	Partial []Message // what the failing stage was given: the transcript so far (may be nil)
 }
 
 func (e *StageError) Error() string {
@@ -47,9 +56,9 @@ type RouteError struct {
 
 func (e *RouteError) Error() string {
 	if e.Key == "" {
-		return fmt.Sprintf("route: %s", e.Err.Error())
+		return fmt.Sprintf("route: %v", e.Err)
 	}
-	return fmt.Sprintf("route %q: %s", e.Key, e.Err.Error())
+	return fmt.Sprintf("route %q: %v", e.Key, e.Err)
 }
 
 func (e *RouteError) Unwrap() error { return e.Err }

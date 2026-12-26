@@ -38,8 +38,8 @@ type Message struct {
 	Content    []Part
 	ToolCalls  []ToolCall
 	ToolCallID string // set when Role == RoleTool
-	Name       string
-	IsError    bool // when Role == RoleTool, marks the tool_result as a failure
+	Name       string // on a model's reply, the provider's stop reason (e.g. "end_turn", "max_tokens")
+	IsError    bool   // when Role == RoleTool, marks the tool_result as a failure
 }
 
 // Part is a sealed interface for message content blocks.
