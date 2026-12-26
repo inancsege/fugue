@@ -2,6 +2,7 @@ package fugue
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"slices"
 )
@@ -12,20 +13,68 @@ import (
 // emitted, concatenated in order. The returned Agent's output is the final
 // transcript: input + every agent's output, in order.
 //
-// Sequential() panics — a zero-agent pipeline is a programming bug.
-// Sequential(a) returns a directly.
+// Inside another combinator a Sequential contributes only the messages its
+// stages produced, so nesting never repeats the input:
+// Sequential(x, Sequential(a, b)) yields the same transcript as
+// Sequential(x, a, b).
+//
+// Every Stream frame holds the transcript as of that frame, and the terminal
+// frame equals what Invoke returns.
+//
+// Sequential panics if given no agents or a nil agent — both are programming
+// bugs. Sequential(a) returns a directly.
 func Sequential(agents ...Agent) Agent {
 	if len(agents) == 0 {
 		panic("fugue: Sequential() requires at least one agent")
 	}
+	stages := nestAll("Sequential", agents)
 	if len(agents) == 1 {
 		return agents[0]
 	}
-	return &sequential{agents: slices.Clone(agents)}
+	return &sequential{agents: stages}
 }
 
 type sequential struct {
 	agents []Agent
+	nested bool // leave the input out of the output
+}
+
+// nestAll returns the nested form of each agent, panicking on a nil one.
+func nestAll(combinator string, agents []Agent) []Agent {
+	out := make([]Agent, len(agents))
+	for i, a := range agents {
+		if a == nil {
+			panic(fmt.Sprintf("fugue: %s() agent %d is nil", combinator, i))
+		}
+		out[i] = nest(a)
+	}
+	return out
+}
+
+// nest returns a as a surrounding combinator must run it: producing only new
+// messages. Sequential is the one combinator that echoes its input, so it is
+// the one that changes, whether used directly or behind a Router. (Parallel
+// nests its own children when it is built.)
+func nest(a Agent) Agent {
+	switch a := a.(type) {
+	case *sequential:
+		return &sequential{agents: a.agents, nested: true}
+	case *router:
+		routes := make(map[string]Agent, len(a.routes))
+		for key, agent := range a.routes {
+			routes[key] = nest(agent)
+		}
+		return &router{decide: a.decide, routes: routes}
+	}
+	return a
+}
+
+// output is the part of transcript this Sequential reports to its caller.
+func (s *sequential) output(in, transcript []Message) []Message {
+	if s.nested {
+		return transcript[len(in):]
+	}
+	return transcript
 }
 
 func (s *sequential) Invoke(ctx context.Context, in []Message) ([]Message, error) {
@@ -40,7 +89,7 @@ func (s *sequential) Invoke(ctx context.Context, in []Message) ([]Message, error
 		// shared backing array.
 		transcript = append(slices.Clip(transcript), out...)
 	}
-	return transcript, nil
+	return s.output(in, transcript), nil
 }
 
 func (s *sequential) Stream(ctx context.Context, in []Message) iter.Seq2[Event[[]Message], error] {
@@ -49,39 +98,30 @@ func (s *sequential) Stream(ctx context.Context, in []Message) iter.Seq2[Event[[
 		last := len(s.agents) - 1
 
 		for i, a := range s.agents {
-			var stageOut []Message
+			sofar := transcript // transcript including this stage's latest frame
 			sawDone := false
-			isLast := i == last
 
 			for ev, err := range a.Stream(ctx, transcript) {
 				if err != nil {
 					yield(Event[[]Message]{}, &StageError{Index: i, Err: err, Partial: transcript})
 					return
 				}
-				if ev.Done {
-					sawDone = true
-					if !isLast {
-						ev.Done = false
-					}
-				}
+				sawDone = sawDone || ev.Done
 				// Event.Delta is cumulative for []Message Runnables — see runnable.go
 				// godoc. Each frame's Delta holds the stage's complete output so far.
-				stageOut = ev.Delta
-				if !yield(ev, nil) {
+				sofar = append(slices.Clip(transcript), ev.Delta...)
+				frame := Event[[]Message]{Delta: s.output(in, sofar), Done: ev.Done && i == last}
+				if !yield(frame, nil) {
 					return
 				}
 			}
-			// Defensive: a stage that violated the Runnable.Stream contract by
-			// emitting zero frames or no terminal Done frame would otherwise
-			// leave the consumer waiting. On the last stage we synthesise the
-			// terminal frame so downstream consumers see the Done they're
-			// promised. Mid-pipeline we just thread whatever stageOut we have.
-			if isLast && !sawDone {
-				if !yield(Event[[]Message]{Delta: stageOut, Done: true}, nil) {
-					return
-				}
+			transcript = sofar
+			// Defensive: a last stage that violated the Runnable.Stream contract
+			// by emitting no terminal Done frame would otherwise leave the
+			// consumer waiting, so synthesise the Done they're promised.
+			if i == last && !sawDone {
+				yield(Event[[]Message]{Delta: s.output(in, transcript), Done: true}, nil)
 			}
-			transcript = append(slices.Clip(transcript), stageOut...)
 		}
 	}
 }

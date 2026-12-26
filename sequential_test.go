@@ -291,8 +291,9 @@ func TestSequential_StreamWrapsStageError(t *testing.T) {
 			{Delta: []Message{msg(RoleAssistant, "from-a")}, Done: true},
 		},
 	}
-	b := &fakeAgent{
-		streamErr: boom,
+	b := &fakeAgent{ // fails mid-reply: Partial is what it was given, not what it began
+		streamFrames: []Event[[]Message]{{Delta: []Message{msg(RoleAssistant, "from-b")}}},
+		streamErr:    boom,
 	}
 	c := &fakeAgent{
 		streamFrames: []Event[[]Message]{
@@ -400,5 +401,26 @@ func TestSequential_StreamStopsOnConsumerCancel(t *testing.T) {
 	}
 	if b.seenStreamIn != nil {
 		t.Errorf("agent b was streamed despite consumer cancel: seenStreamIn=%v", b.seenStreamIn)
+	}
+}
+
+func TestSequential_StreamFramesGrowTheTranscript(t *testing.T) {
+	a := &fakeAgent{streamFrames: []Event[[]Message]{
+		{Delta: []Message{msg(RoleAssistant, "a1")}},
+		{Delta: []Message{msg(RoleAssistant, "a2")}, Done: true},
+	}}
+	b := &fakeAgent{streamFrames: []Event[[]Message]{
+		{Delta: []Message{msg(RoleAssistant, "b")}, Done: true},
+	}}
+
+	var got []string
+	for ev, err := range Sequential(a, b).Stream(context.Background(), []Message{msg(RoleUser, "in")}) {
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		got = append(got, texts(ev.Delta))
+	}
+	if want := []string{"in a1", "in a2", "in a2 b"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("frames = %q, want %q", got, want)
 	}
 }

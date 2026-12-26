@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 )
 
 // ToolDef is a tool definition bound to an agent at construction.
@@ -16,7 +17,23 @@ type ToolDef struct {
 	name        string
 	description string
 	schema      json.RawMessage
-	invoke      func(context.Context, json.RawMessage) (out json.RawMessage, isError bool, transportErr error)
+	invoke      toolFunc
+}
+
+type toolFunc = func(context.Context, json.RawMessage) (out json.RawMessage, isError bool, transportErr error)
+
+// recovering turns a panic in run into a model-visible error, logging its
+// stack: the model is told, but the operator has to find out too.
+func recovering(name string, run toolFunc) toolFunc {
+	return func(ctx context.Context, args json.RawMessage) (out json.RawMessage, isError bool, transportErr error) {
+		defer func() {
+			if r := recover(); r != nil {
+				logPanic(ctx, "tool "+name, r)
+				out, isError, transportErr = json.RawMessage(fmt.Sprintf("tool panic: %v", r)), true, nil
+			}
+		}()
+		return run(ctx, args)
+	}
 }
 
 // Name returns the tool's name. Visible to the model.
@@ -52,15 +69,19 @@ func (t ToolDef) Invoke(ctx context.Context, args json.RawMessage) (json.RawMess
 // The In type is reflected into a JSON Schema (see reflectInputSchema for
 // supported types and tag conventions). Out is JSON-marshaled when the tool
 // returns. Both In and Out should be struct types — pass a json.RawMessage
-// field or use RawTool for non-struct shapes.
+// field or use RawTool for non-struct shapes, and for an In whose JSON format is
+// not that of its Go fields.
 //
 // Semantics:
-//   - args fail to unmarshal into In → tool_result{is_error:true, content: err.Error()}
-//   - fn returns non-nil error      → tool_result{is_error:true, content: err.Error()}
-//   - fn panics                      → tool_result{is_error:true, content: "tool panic: ..."}
-//   - out fails to marshal           → transport error (bubbles out of Invoke;
-//                                       this is a programming bug — Out contains
-//                                       a chan, func, etc.)
+//   - args fail to unmarshal into In, or lack a required top-level property →
+//     tool_result{is_error:true} saying what is wrong; fn does not run. Null
+//     counts as lacking unless the property's schema is {}. An In with its own
+//     UnmarshalJSON decides for itself what it requires.
+//   - fn returns non-nil error → tool_result{is_error:true, content: err.Error()}
+//   - fn panics → tool_result{is_error:true, content: "tool panic: ..."}, with
+//     the stack logged through log/slog's default logger
+//   - out fails to marshal → transport error (bubbles out of Invoke; this is a
+//     programming bug — Out contains a chan, func, etc.)
 //
 // Tool panics at construction if In's schema cannot be reflected, if name or
 // description is empty, or if fn is nil.
@@ -77,28 +98,30 @@ func Tool[In, Out any](
 	if fn == nil {
 		panic("fugue.Tool: fn must not be nil")
 	}
-	var zero In
-	schema, err := reflectInputSchema(reflect.TypeOf(zero))
+	schema, err := reflectInputSchema(reflect.TypeFor[In]())
 	if err != nil {
 		// reflectInputSchema errors already include the "fugue.Tool:" prefix.
 		panic(err.Error())
+	}
+	var spec argSpec
+	if err := json.Unmarshal(schema, &spec); err != nil {
+		panic("fugue.Tool: reflected schema is not valid JSON: " + err.Error())
+	}
+	if t := reflect.TypeFor[In](); t.Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
+		spec.Required = nil // In decodes itself, and may fill in what is absent
 	}
 
 	return ToolDef{
 		name:        name,
 		description: description,
 		schema:      schema,
-		invoke: func(ctx context.Context, args json.RawMessage) (out json.RawMessage, isError bool, transportErr error) {
-			defer func() {
-				if r := recover(); r != nil {
-					out = json.RawMessage(fmt.Sprintf("tool panic: %v", r))
-					isError = true
-					transportErr = nil
-				}
-			}()
+		invoke: recovering(name, func(ctx context.Context, args json.RawMessage) (json.RawMessage, bool, error) {
 			var in In
 			if err := json.Unmarshal(args, &in); err != nil {
 				return json.RawMessage(err.Error()), true, nil
+			}
+			if missing := spec.missing(args); len(missing) > 0 {
+				return json.RawMessage("missing required arguments: " + strings.Join(missing, ", ")), true, nil
 			}
 			result, err := fn(ctx, in)
 			if err != nil {
@@ -109,8 +132,39 @@ func Tool[In, Out any](
 				return nil, false, fmt.Errorf("fugue.Tool %q: marshal output: %w", name, err)
 			}
 			return outBytes, false, nil
-		},
+		}),
 	}
+}
+
+// argSpec is the part of a tool's schema that says what a call must contain.
+type argSpec struct {
+	Properties map[string]struct{ Type string }
+	Required   []string
+}
+
+// missing lists the required properties that args leaves out, or gives as null
+// although they have a type. encoding/json leaves such a field at its zero
+// value without complaint, which would let a tool run on input the model never
+// gave. Names match in any case, as they do for encoding/json.
+//
+// ponytail: top level only; walk the schema if nested omissions turn up.
+func (s argSpec) missing(args json.RawMessage) []string {
+	var got map[string]json.RawMessage
+	_ = json.Unmarshal(args, &got) // args already decoded into the tool's struct
+	var missing []string
+	for _, name := range s.Required {
+		given := false
+		for key, value := range got {
+			_, exact := s.Properties[key] // then it is that property's, not name's
+			if (key == name || strings.EqualFold(key, name) && !exact) && (string(value) != "null" || s.Properties[name].Type == "") {
+				given = true
+			}
+		}
+		if !given {
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }
 
 // RawTool wraps a raw JSON-in/JSON-out function as a fugue tool.
@@ -143,19 +197,12 @@ func RawTool(
 		name:        name,
 		description: description,
 		schema:      schema,
-		invoke: func(ctx context.Context, args json.RawMessage) (out json.RawMessage, isError bool, transportErr error) {
-			defer func() {
-				if r := recover(); r != nil {
-					out = json.RawMessage(fmt.Sprintf("tool panic: %v", r))
-					isError = true
-					transportErr = nil
-				}
-			}()
+		invoke: recovering(name, func(ctx context.Context, args json.RawMessage) (json.RawMessage, bool, error) {
 			result, err := fn(ctx, args)
 			if err != nil {
 				return json.RawMessage(err.Error()), true, nil
 			}
 			return result, false, nil
-		},
+		}),
 	}
 }

@@ -45,4 +45,10 @@ type Event[O any] struct {
 // All public combinators (Sequential, Parallel, Router) take and return Agent.
 // Use the generic [Runnable] form for typed conversion components at the
 // edges of a flow.
+//
+// An Agent of your own should return only the messages it produced, not the
+// input it was given: Sequential appends each stage's output to the
+// transcript, so an echoed input would appear twice. (Combinators account for
+// a nested Sequential themselves, but cannot see one inside your own type.) It
+// must not modify the input messages, which other agents may be reading.
 type Agent = Runnable[[]Message, []Message]

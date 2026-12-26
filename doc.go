@@ -5,5 +5,7 @@
 // and testing. Multi-agent flows are composed with combinators (Sequential, Parallel,
 // Router) rather than graph builders.
 //
-// This package is in early scaffolding; the API is being designed in the open.
+// The core has no dependencies outside the standard library. Models come from
+// provider modules such as github.com/inancsege/fugue/anthropic; tools are plain
+// Go functions wrapped with [Tool].
 package fugue

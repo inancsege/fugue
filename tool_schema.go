@@ -1,15 +1,22 @@
 package fugue
 
 import (
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 	"time"
+	"unicode"
 )
 
-// timeTimeType is cached for cheap equality checks in typeToSchema.
-var timeTimeType = reflect.TypeOf(time.Time{})
+var (
+	timeTimeType        = reflect.TypeFor[time.Time]()
+	jsonNumberType      = reflect.TypeFor[json.Number]()
+	jsonMarshalerType   = reflect.TypeFor[json.Marshaler]()
+	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+)
 
 // reflectInputSchema produces a JSON Schema Draft 7-ish object from a Go
 // type. The top-level type must be a struct (or pointer to struct). The
@@ -27,8 +34,90 @@ func reflectInputSchema(t reflect.Type) (json.RawMessage, error) {
 	if t.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("fugue.Tool: input type must be a struct (or pointer to struct), got %s", t.Kind())
 	}
+	// Embedding time.Time or netip.Addr does this: the struct gets its methods.
+	if string(ownFormat(t)) == stringJSON && !decodes(t, `{}`) {
+		return nil, fmt.Errorf("fugue.Tool: input type %s has a method, perhaps from an embedded field, that decodes it from a JSON string; tool arguments are an object", t)
+	}
 	visited := map[reflect.Type]bool{}
 	return structSchemaVisited(t, "", visited)
+}
+
+// prop is one JSON property of a struct.
+type prop struct {
+	name     string
+	path     string // Go field path, for error messages
+	schema   json.RawMessage
+	required bool
+	depth    int  // how many embedded structs it was promoted through
+	tagged   bool // the name comes from the json tag
+}
+
+// beats reports whether encoding/json prefers p to q for the name they share:
+// the least-embedded field wins, then the one named by its tag.
+func (p prop) beats(q prop) bool {
+	return p.depth < q.depth || p.depth == q.depth && p.tagged && !q.tagged
+}
+
+// structProps lists t's JSON properties in declaration order. Fields of an
+// embedded struct without a json name are promoted, because that is where
+// encoding/json looks for them.
+func structProps(t reflect.Type, path string, depth int, visited map[reflect.Type]bool) ([]prop, error) {
+	if visited[t] {
+		return nil, fmt.Errorf("fugue.Tool: field %q is a recursive type %s; recursive types are not supported in v1 — use RawTool", path, t.String())
+	}
+	visited[t] = true
+	defer delete(visited, t)
+
+	var props []prop
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := parseJSONTag(f)
+		if tag.skip {
+			continue
+		}
+		fieldPath := path + "." + f.Name
+		if path == "" {
+			fieldPath = f.Name
+		}
+
+		elem, isPtr := f.Type, f.Type.Kind() == reflect.Pointer
+		if isPtr {
+			elem = elem.Elem()
+		}
+		// encoding/json fills an unexported embedded struct, but cannot
+		// allocate one behind a pointer.
+		if !f.IsExported() && (!f.Anonymous || isPtr || elem.Kind() != reflect.Struct) {
+			continue
+		}
+		if tag.invalid {
+			return nil, fmt.Errorf("fugue.Tool: field %q: the json name %q has characters that encoding/json does not accept in a name", fieldPath, tag.name)
+		}
+		if f.Anonymous && !tag.named && elem.Kind() == reflect.Struct {
+			promoted, err := structProps(elem, fieldPath, depth+1, visited)
+			if err != nil {
+				return nil, err
+			}
+			for _, p := range promoted {
+				p.required = p.required && !isPtr
+				props = append(props, p)
+			}
+			continue
+		}
+
+		schema, required, err := fieldSchemaVisited(f, tag, fieldPath, visited)
+		if err != nil {
+			return nil, err
+		}
+		props = append(props, prop{
+			name:     tag.name,
+			path:     fieldPath,
+			schema:   schema,
+			required: required && !tag.optional,
+			depth:    depth,
+			tagged:   tag.named,
+		})
+	}
+	return props, nil
 }
 
 // structSchemaVisited builds a JSON Schema object for a struct type. path is
@@ -41,39 +130,28 @@ func reflectInputSchema(t reflect.Type) (json.RawMessage, error) {
 // build — encoding/json sorts map keys alphabetically, and we want stable,
 // declaration-ordered output for readability.
 func structSchemaVisited(t reflect.Type, path string, visited map[reflect.Type]bool) (json.RawMessage, error) {
-	if visited[t] {
-		return nil, fmt.Errorf("fugue.Tool: field %q is a recursive type %s; recursive types are not supported in v1 — use RawTool", path, t.String())
+	all, err := structProps(t, path, 0, visited)
+	if err != nil {
+		return nil, err
 	}
-	visited[t] = true
-	defer delete(visited, t)
-
-	type prop struct {
-		name   string
-		schema json.RawMessage
+	winner := map[string]int{} // name → index into all
+	for i, p := range all {
+		if j, clash := winner[p.name]; !clash || p.beats(all[j]) {
+			winner[p.name] = i
+		}
 	}
 	var props []prop
 	var required []string
-
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if !f.IsExported() {
+	for i, p := range all {
+		if winner[p.name] != i {
+			if !all[winner[p.name]].beats(p) {
+				return nil, fmt.Errorf("fugue.Tool: field %q: more than one field is named %q in JSON; encoding/json would ignore them all", p.path, p.name)
+			}
 			continue
 		}
-		name, omitempty, skip := parseJSONTag(f)
-		if skip {
-			continue
-		}
-		fieldPath := path + "." + f.Name
-		if path == "" {
-			fieldPath = f.Name
-		}
-		propSchema, fieldRequired, err := fieldSchemaVisited(f, fieldPath, visited)
-		if err != nil {
-			return nil, err
-		}
-		props = append(props, prop{name: name, schema: propSchema})
-		if !omitempty && fieldRequired {
-			required = append(required, name)
+		props = append(props, p)
+		if p.required {
+			required = append(required, p.name)
 		}
 	}
 
@@ -110,7 +188,7 @@ func structSchemaVisited(t reflect.Type, path string, visited map[reflect.Type]b
 // fields are non-required (pointer semantics: nil means absent). Description
 // from the `fugue:` tag and enum from the `fugueEnum:` tag are layered into
 // the resulting schema.
-func fieldSchemaVisited(f reflect.StructField, path string, visited map[reflect.Type]bool) (schema json.RawMessage, required bool, err error) {
+func fieldSchemaVisited(f reflect.StructField, tag jsonTag, path string, visited map[reflect.Type]bool) (schema json.RawMessage, required bool, err error) {
 	desc := f.Tag.Get("fugue")
 	enumTag := f.Tag.Get("fugueEnum")
 	fieldType := f.Type
@@ -129,6 +207,12 @@ func fieldSchemaVisited(f reflect.StructField, path string, visited map[reflect.
 	if err != nil {
 		return nil, false, err
 	}
+	if tag.quoted && checkType.Kind() == reflect.String && checkType != jsonNumberType {
+		return nil, false, fmt.Errorf("fugue.Tool: field %q: the json option \"string\" on a string field makes encoding/json expect quotes inside the string, which no model sends — remove it", path)
+	}
+	if tag.quoted && checkType.Kind() >= reflect.Bool && checkType.Kind() <= reflect.Float64 {
+		s = json.RawMessage(stringJSON) // `json:",string"` numbers and booleans
+	}
 	if enumTag != "" {
 		s = injectEnum(s, enumTag)
 	}
@@ -136,6 +220,59 @@ func fieldSchemaVisited(f reflect.StructField, path string, visited map[reflect.
 		s = injectDescription(s, desc)
 	}
 	return s, required, nil
+}
+
+const (
+	anyJSON    = `{}` // allows every value
+	stringJSON = `{"type":"string"}`
+)
+
+// ownFormat returns the schema of a type that decodes itself, whatever it looks
+// like in Go: a string for netip.Addr or slog.Level, any JSON where the format
+// can't be told. It returns nil for a type that its Go type describes.
+func ownFormat(t reflect.Type) json.RawMessage {
+	p := reflect.PointerTo(t)
+	if !p.Implements(jsonUnmarshalerType) {
+		if p.Implements(textUnmarshalerType) {
+			return json.RawMessage(stringJSON)
+		}
+		return nil
+	}
+	if !p.Implements(jsonMarshalerType) {
+		return nil // most likely decodes the Go type and fills in defaults
+	}
+	zero := encodedZero(t)
+	if zero == "" {
+		return json.RawMessage(anyJSON)
+	}
+	if !decodes(t, zero) {
+		// Either the zero value is not valid input, or the methods are not a pair:
+		// one of them comes from an embedded field.
+		if decodes(t, `{}`) {
+			return nil
+		}
+		if t.Kind() == reflect.Struct {
+			return json.RawMessage(anyJSON) // could be either
+		}
+	}
+	if strings.HasPrefix(zero, `"`) {
+		return json.RawMessage(stringJSON)
+	}
+	return json.RawMessage(anyJSON)
+}
+
+// encodedZero returns what encoding/json writes for a zero t, or "" if t's
+// MarshalJSON can't cope with one.
+func encodedZero(t reflect.Type) string {
+	defer func() { _ = recover() }()
+	b, _ := json.Marshal(reflect.New(t).Interface())
+	return string(b)
+}
+
+// decodes reports whether encoding/json reads data into a t.
+func decodes(t reflect.Type, data string) bool {
+	defer func() { _ = recover() }()
+	return json.Unmarshal([]byte(data), reflect.New(t).Interface()) == nil
 }
 
 // typeToSchema produces a JSON Schema fragment for a Go type. Container
@@ -149,16 +286,19 @@ func typeToSchema(t reflect.Type, path string, visited map[reflect.Type]bool) (j
 	// json.RawMessage is []byte under the hood — match by exact type so
 	// it doesn't fall into the generic slice path.
 	if t == reflect.TypeOf(json.RawMessage(nil)) {
-		return json.RawMessage(`{}`), nil
+		return json.RawMessage(anyJSON), nil
 	}
 	// time.Time is a struct but its zero-value semantics aren't expressible
 	// in JSON Schema, so reject explicitly and point users at RawTool.
 	if t == timeTimeType {
 		return nil, fmt.Errorf("fugue.Tool: field %q is time.Time; time.Time is not supported in v1 — use string (RFC3339) or int64 (unix), or use RawTool", path)
 	}
+	if own := ownFormat(t); own != nil {
+		return own, nil
+	}
 	switch t.Kind() {
 	case reflect.String:
-		return json.RawMessage(`{"type":"string"}`), nil
+		return json.RawMessage(stringJSON), nil
 	case reflect.Bool:
 		return json.RawMessage(`{"type":"boolean"}`), nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
@@ -195,30 +335,38 @@ func typeToSchema(t reflect.Type, path string, visited map[reflect.Type]bool) (j
 	return nil, fmt.Errorf("fugue.Tool: field %q has unsupported type %s", path, t.String())
 }
 
-// parseJSONTag returns (name, omitempty, skip):
-//   - name = explicit `json:"name"` or the struct field name when the tag is
-//     absent.
-//   - omitempty = true if the json tag includes ",omitempty".
-//   - skip = true if the json tag is "-".
-func parseJSONTag(f reflect.StructField) (name string, omitempty bool, skip bool) {
+// jsonTag is a field's `json:"..."` tag as encoding/json reads it.
+type jsonTag struct {
+	name     string // property name; the Go field name when the tag gives none
+	named    bool   // the tag gave the name
+	invalid  bool   // the name is one encoding/json reads differently, depending on the Go version
+	skip     bool   // json:"-"
+	optional bool   // omitempty or omitzero
+	quoted   bool   // string: a number or boolean carried in a JSON string
+}
+
+func parseJSONTag(f reflect.StructField) jsonTag {
 	tag := f.Tag.Get("json")
 	if tag == "-" {
-		return "", false, true
-	}
-	if tag == "" {
-		return f.Name, false, false
+		return jsonTag{skip: true}
 	}
 	parts := strings.Split(tag, ",")
-	name = parts[0]
-	if name == "" {
-		name = f.Name
+	out := jsonTag{name: parts[0], named: parts[0] != ""}
+	out.invalid = strings.ContainsFunc(out.name, func(c rune) bool {
+		return !unicode.IsLetter(c) && !unicode.IsDigit(c) && !strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", c)
+	})
+	if !out.named {
+		out.name = f.Name
 	}
-	for _, p := range parts[1:] {
-		if p == "omitempty" {
-			omitempty = true
+	for _, opt := range parts[1:] {
+		switch opt {
+		case "omitempty", "omitzero":
+			out.optional = true
+		case "string":
+			out.quoted = true
 		}
 	}
-	return name, omitempty, false
+	return out
 }
 
 // injectEnum inserts an "enum" key into a string schema. The enum is parsed

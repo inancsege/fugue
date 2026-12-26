@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -133,5 +134,121 @@ func TestComposition_RouterOfToolUsingAgent(t *testing.T) {
 	}
 	if txt, ok := out[0].Content[0].(Text); !ok || txt.Text != "tool-using answer" {
 		t.Errorf("router did not forward tool-using agent's trace verbatim: %+v", out)
+	}
+}
+
+// say is an agent that replies with one fixed assistant message.
+func say(text string) Agent {
+	return AgentFunc(func(context.Context, []Message) ([]Message, error) {
+		return []Message{msg(RoleAssistant, text)}, nil
+	})
+}
+
+// texts flattens messages to their text, for readable comparisons.
+func texts(ms []Message) string {
+	var out []string
+	for _, m := range ms {
+		for _, p := range m.Content {
+			if t, ok := p.(Text); ok {
+				out = append(out, t.Text)
+			}
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// Every way of nesting combinators must produce each message exactly once, and
+// Stream's terminal frame must equal what Invoke returns.
+func TestComposition_NestingLosesAndDuplicatesNothing(t *testing.T) {
+	route := func(a Agent) Agent {
+		return Router(func(context.Context, []Message) (string, error) { return "k", nil }, map[string]Agent{"k": a})
+	}
+	ab := Sequential(say("a"), say("b"))
+
+	for _, tc := range []struct {
+		name  string
+		agent Agent
+		want  string
+	}{
+		{"Seq(a,b)", ab, "in a b"},
+		{"Seq(x,Seq(a,b))", Sequential(say("x"), ab), "in x a b"},
+		{"Seq(Seq(a,b),x)", Sequential(ab, say("x")), "in a b x"},
+		{"Seq(x,Router(Seq(a,b)))", Sequential(say("x"), route(ab)), "in x a b"},
+		{"Seq(x,Router(Router(Seq(a,b))))", Sequential(say("x"), route(route(ab))), "in x a b"},
+		{"Seq(x,Par(Seq(a,b),y))", Sequential(say("x"), Parallel(ab, say("y"))), "in x a b y"},
+		{"Par(Seq(a,b),y)", Parallel(ab, say("y")), "a b y"},
+		{"Par(Seq(a,b))", Parallel(ab), "a b"},
+		{"Par(Router(Seq(a,b)))", Parallel(route(ab)), "a b"},
+		{"Seq(x,Seq(a,silent))", Sequential(say("x"), Sequential(say("a"), &streamlessAgent{})), "in x a"},
+		{"Par(Router(Seq(a,b)),y)", Parallel(route(ab), say("y")), "a b y"},
+		{"Router(Seq(a,b))", route(ab), "in a b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := []Message{msg(RoleUser, "in")}
+
+			out, err := tc.agent.Invoke(context.Background(), in)
+			if err != nil {
+				t.Fatalf("Invoke: %v", err)
+			}
+			if got := texts(out); got != tc.want {
+				t.Errorf("Invoke = %q, want %q", got, tc.want)
+			}
+
+			var last Event[[]Message]
+			for ev, err := range tc.agent.Stream(context.Background(), in) {
+				if err != nil {
+					t.Fatalf("Stream: %v", err)
+				}
+				last = ev
+			}
+			if !last.Done {
+				t.Error("last frame should have Done=true")
+			}
+			if got := texts(last.Delta); got != tc.want {
+				t.Errorf("Stream terminal frame = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestComposition_StageAfterNestedPipelineSeesAllOfIt(t *testing.T) {
+	spy := &fakeAgent{streamFrames: []Event[[]Message]{{Done: true}}}
+	pipeline := Sequential(Sequential(say("a"), say("b")), spy)
+	in := []Message{msg(RoleUser, "in")}
+
+	if _, err := pipeline.Invoke(context.Background(), in); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if got := texts(spy.seenInvokeIn); got != "in a b" {
+		t.Errorf("Invoke: next stage saw %q, want %q", got, "in a b")
+	}
+
+	for _, err := range pipeline.Stream(context.Background(), in) {
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+	}
+	if got := texts(spy.seenStreamIn); got != "in a b" {
+		t.Errorf("Stream: next stage saw %q, want %q", got, "in a b")
+	}
+}
+
+func TestCombinators_PanicOnNilAgent(t *testing.T) {
+	decide := func(context.Context, []Message) (string, error) { return "", nil }
+	for name, build := range map[string]func(){
+		"Sequential":      func() { Sequential(say("a"), nil) },
+		"Sequential(nil)": func() { Sequential(nil) },
+		"Parallel":        func() { Parallel(say("a"), nil) },
+		"Parallel(nil)":   func() { Parallel(nil) },
+		"Router":          func() { Router(decide, map[string]Agent{"k": nil}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Error("expected a panic at construction")
+				}
+			}()
+			build()
+		})
 	}
 }
