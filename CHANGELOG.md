@@ -13,6 +13,8 @@ versions may contain breaking changes; they are listed first.
 - `Sequential.Stream` frames hold the whole transcript so far, so the terminal
   frame equals what `Invoke` returns. They used to hold only the current
   stage's output, and a stage after a nested `Sequential` missed part of it.
+- `Sequential(a)` with one agent works like any other `Sequential`: it returns the
+  input too, and errors arrive wrapped in `*StageError`. It used to be `a` itself.
 - anthropic: a conversation that ends with an assistant message is sent with a
   short user message after it, because current models reject it otherwise. If
   you end a conversation that way to prefill the reply, which older models
