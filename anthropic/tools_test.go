@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,42 +50,35 @@ func TestRunTools_OrdersResultsByCallIndex(t *testing.T) {
 }
 
 func TestRunTools_RunsToolsInParallel(t *testing.T) {
-	// Each tool waits 50ms. Sequential would take ≥100ms; parallel ~50ms.
-	// We assert the wall-clock is under 90ms as a loose bound.
-	var inflight atomic.Int32
-	var maxInflight atomic.Int32
+	// Each tool waits for the other to start, which only parallel dispatch
+	// allows; the timeout just stops a regression from hanging the test.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var started sync.WaitGroup
+	started.Add(2)
+	bothStarted := make(chan struct{})
+	go func() { started.Wait(); close(bothStarted) }()
 
 	mk := func(name string) fugue.ToolDef {
 		return fugue.RawTool(name, name, json.RawMessage(`{"type":"object"}`),
-			func(_ context.Context, _ json.RawMessage) (json.RawMessage, error) {
-				n := inflight.Add(1)
-				for {
-					m := maxInflight.Load()
-					if n <= m || maxInflight.CompareAndSwap(m, n) {
-						break
-					}
+			func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+				started.Done()
+				select {
+				case <-bothStarted:
+					return json.RawMessage(`"ok"`), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
 				}
-				time.Sleep(50 * time.Millisecond)
-				inflight.Add(-1)
-				return json.RawMessage(`"ok"`), nil
 			})
 	}
 	a := makeAgent(mk("a"), mk("b"))
 
-	start := time.Now()
-	_, err := a.runTools(context.Background(), []fugue.ToolCall{
+	_, err := a.runTools(ctx, []fugue.ToolCall{
 		{ID: "1", Name: "a", Arguments: json.RawMessage(`{}`)},
 		{ID: "2", Name: "b", Arguments: json.RawMessage(`{}`)},
 	})
-	elapsed := time.Since(start)
 	if err != nil {
-		t.Fatalf("runTools: %v", err)
-	}
-	if elapsed > 90*time.Millisecond {
-		t.Errorf("parallel dispatch should complete in <90ms, took %v", elapsed)
-	}
-	if maxInflight.Load() < 2 {
-		t.Errorf("expected concurrent execution (maxInflight=%d, want ≥2)", maxInflight.Load())
+		t.Fatalf("tools did not run concurrently: %v", err)
 	}
 }
 

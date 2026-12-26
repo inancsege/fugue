@@ -771,15 +771,11 @@ func TestBuildParams_InjectsTools(t *testing.T) {
 	if got.Description.Value != "search the corpus" {
 		t.Errorf("Description = %q, want search the corpus", got.Description.Value)
 	}
-	// Properties.q should be present.
-	propsBytes, err := json.Marshal(got.InputSchema.Properties)
+	schema, err := json.Marshal(got.InputSchema)
 	if err != nil {
-		t.Fatalf("marshal properties: %v", err)
+		t.Fatalf("marshal schema: %v", err)
 	}
-	if !strings.Contains(string(propsBytes), `"q":{"type":"string"}`) {
-		t.Errorf("properties = %s, want q:{type:string}", propsBytes)
-	}
-	if len(got.InputSchema.Required) != 1 || got.InputSchema.Required[0] != "q" {
-		t.Errorf("Required = %v, want [q]", got.InputSchema.Required)
+	if want := `{"properties":{"q":{"type":"string"}},"required":["q"],"type":"object"}`; string(schema) != want {
+		t.Errorf("InputSchema = %s, want %s", schema, want)
 	}
 }

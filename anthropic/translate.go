@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/inancsege/fugue"
 )
 
@@ -62,9 +64,6 @@ func partsToText(parts []fugue.Part) string {
 // RoleTool messages collapse into a single user-role message containing
 // multiple tool_result blocks (Anthropic's required shape).
 func toAPIMessages(in []fugue.Message) ([]sdk.MessageParam, error) {
-	if len(in) == 0 {
-		return nil, errors.New("anthropic: at least one non-system message is required")
-	}
 	out := make([]sdk.MessageParam, 0, len(in))
 	i := 0
 	for i < len(in) {
@@ -75,6 +74,9 @@ func toAPIMessages(in []fugue.Message) ([]sdk.MessageParam, error) {
 			if err != nil {
 				return nil, err
 			}
+			if len(blocks) == 0 {
+				return nil, errors.New("anthropic: user message has no content")
+			}
 			out = append(out, sdk.NewUserMessage(blocks...))
 			i++
 		case fugue.RoleAssistant:
@@ -82,7 +84,10 @@ func toAPIMessages(in []fugue.Message) ([]sdk.MessageParam, error) {
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, sdk.NewAssistantMessage(blocks...))
+			// A turn of nothing but reasoning has nothing the API would accept.
+			if len(blocks) > 0 {
+				out = append(out, sdk.NewAssistantMessage(blocks...))
+			}
 			i++
 		case fugue.RoleTool:
 			var blocks []sdk.ContentBlockParamUnion
@@ -91,7 +96,11 @@ func toAPIMessages(in []fugue.Message) ([]sdk.MessageParam, error) {
 				if tm.ToolCallID == "" {
 					return nil, errors.New("anthropic: RoleTool message requires ToolCallID")
 				}
-				blocks = append(blocks, sdk.NewToolResultBlock(tm.ToolCallID, partsToText(tm.Content), tm.IsError))
+				block, err := toolResultBlock(tm)
+				if err != nil {
+					return nil, err
+				}
+				blocks = append(blocks, block)
 				i++
 			}
 			out = append(out, sdk.NewUserMessage(blocks...))
@@ -101,21 +110,54 @@ func toAPIMessages(in []fugue.Message) ([]sdk.MessageParam, error) {
 			return nil, fmt.Errorf("anthropic: unknown role %v", m.Role)
 		}
 	}
+	if len(out) == 0 {
+		return nil, errors.New("anthropic: at least one non-system message with content is required")
+	}
 	return out, nil
 }
 
+// awaitsHandoff reports whether messages end with an assistant turn that needs
+// no tool results, so that the next turn is the user's.
+func awaitsHandoff(messages []sdk.MessageParam) bool {
+	if len(messages) == 0 {
+		return false
+	}
+	last := messages[len(messages)-1]
+	return last.Role == sdk.MessageParamRoleAssistant &&
+		!slices.ContainsFunc(last.Content, func(b sdk.ContentBlockParamUnion) bool { return b.OfToolUse != nil })
+}
+
+// toolResultBlock translates a RoleTool message. An empty result is sent
+// without content, since the API rejects blank text; a failure must say
+// something.
+func toolResultBlock(m fugue.Message) (sdk.ContentBlockParamUnion, error) {
+	content, err := contentToBlocks(m.Content, nil)
+	if err != nil {
+		return sdk.ContentBlockParamUnion{}, err
+	}
+	if len(content) == 0 && m.IsError {
+		content = append(content, sdk.NewTextBlock("the tool failed without a message"))
+	}
+	result := sdk.ToolResultBlockParam{ToolUseID: m.ToolCallID, IsError: sdk.Bool(m.IsError)}
+	for _, b := range content {
+		result.Content = append(result.Content, sdk.ToolResultBlockParamContentUnion{OfText: b.OfText, OfImage: b.OfImage})
+	}
+	return sdk.ContentBlockParamUnion{OfToolResult: &result}, nil
+}
+
 // contentToBlocks translates fugue Parts (plus any ToolCalls) into Anthropic
-// content blocks. Reasoning parts on input are dropped silently — Anthropic's
-// extended-thinking blocks are signed by the API and cannot be reconstructed
-// faithfully across the framework boundary, so re-sending them as text would
-// either fail signature verification or pollute the conversation. The model
-// will produce fresh thinking blocks on the next turn if thinking is enabled.
+// content blocks. Blank text is dropped because the API rejects it. Reasoning
+// parts are dropped too: Anthropic's thinking blocks are signed for the model
+// and conversation that produced them, so they cannot be sent on to another
+// agent. Within one agent's tool loop they are replayed; see continueWith.
 func contentToBlocks(parts []fugue.Part, calls []fugue.ToolCall) ([]sdk.ContentBlockParamUnion, error) {
 	out := make([]sdk.ContentBlockParamUnion, 0, len(parts)+len(calls))
 	for _, p := range parts {
 		switch v := p.(type) {
 		case fugue.Text:
-			out = append(out, sdk.NewTextBlock(v.Text))
+			if strings.TrimSpace(v.Text) != "" {
+				out = append(out, sdk.NewTextBlock(v.Text))
+			}
 		case fugue.Reasoning:
 			continue
 		case fugue.Image:
@@ -131,7 +173,11 @@ func contentToBlocks(parts []fugue.Part, calls []fugue.ToolCall) ([]sdk.ContentB
 	for _, tc := range calls {
 		// SDK's NewToolUseBlock wraps Input as `any` — pass json.RawMessage
 		// through; it implements MarshalJSON, so the SDK encodes it verbatim.
-		out = append(out, sdk.NewToolUseBlock(tc.ID, tc.Arguments, tc.Name))
+		args := tc.Arguments
+		if len(args) == 0 {
+			args = json.RawMessage(`{}`) // the API requires an object
+		}
+		out = append(out, sdk.NewToolUseBlock(tc.ID, args, tc.Name))
 	}
 	return out, nil
 }
@@ -182,9 +228,9 @@ func fromAPIResponse(resp *sdk.Message) (fugue.Message, error) {
 }
 
 // toolDefToSDKToolUnion translates a fugue.ToolDef into an Anthropic
-// ToolUnionParam (variant: OfTool). The ToolDef's schema is the full
-// JSON-Schema object {type:object, properties:..., required:...}; we parse
-// it once and place properties/required into the SDK's typed shape.
+// ToolUnionParam (variant: OfTool). The SDK has typed fields for the schema's
+// properties and required; every other keyword ($defs, additionalProperties,
+// ...) travels in its ExtraFields.
 //
 // An invalid schema (cannot parse as a JSON object, or properties not an
 // object) returns an error. Callers (the anthropic agent constructor) should
@@ -197,30 +243,56 @@ func toolDefToSDKToolUnion(td fugue.ToolDef) (sdk.ToolUnionParam, error) {
 		// object schema so the API accepts it.
 		schema = json.RawMessage(`{"type":"object"}`)
 	}
-	var parsed struct {
-		Properties json.RawMessage `json:"properties"`
-		Required   []string        `json:"required"`
-	}
-	if err := json.Unmarshal(schema, &parsed); err != nil {
+	var keywords map[string]json.RawMessage
+	if err := json.Unmarshal(schema, &keywords); err != nil {
 		return sdk.ToolUnionParam{}, fmt.Errorf("anthropic: tool %q has invalid JSON schema: %w", td.Name(), err)
 	}
-	var props any
-	if len(parsed.Properties) > 0 {
-		var m map[string]json.RawMessage
-		if err := json.Unmarshal(parsed.Properties, &m); err != nil {
-			return sdk.ToolUnionParam{}, fmt.Errorf("anthropic: tool %q properties must be a JSON object: %w", td.Name(), err)
+	input := sdk.ToolInputSchemaParam{ExtraFields: map[string]any{}}
+	for keyword, value := range keywords {
+		switch keyword {
+		case "type": // always "object", which the SDK fills in
+		case "properties":
+			var props map[string]json.RawMessage
+			if err := json.Unmarshal(value, &props); err != nil {
+				return sdk.ToolUnionParam{}, fmt.Errorf("anthropic: tool %q properties must be a JSON object: %w", td.Name(), err)
+			}
+			input.Properties = props
+		case "required":
+			if err := json.Unmarshal(value, &input.Required); err != nil {
+				return sdk.ToolUnionParam{}, fmt.Errorf("anthropic: tool %q required must be a list of names: %w", td.Name(), err)
+			}
+		default:
+			input.ExtraFields[keyword] = value
 		}
-		props = m
 	}
-	param := sdk.ToolParam{
-		Name: td.Name(),
-		InputSchema: sdk.ToolInputSchemaParam{
-			Properties: props,
-			Required:   parsed.Required,
-		},
-	}
+	tool := sdk.ToolParam{Name: td.Name(), InputSchema: input}
 	if td.Description() != "" {
-		param.Description = sdk.String(td.Description())
+		tool.Description = sdk.String(td.Description())
 	}
-	return sdk.ToolUnionParam{OfTool: &param}, nil
+	return sdk.ToolUnionParam{OfTool: &tool}, nil
+}
+
+// fixSchemas returns tools with their schemas' keywords in a fixed order. The
+// SDK would shuffle the ones it has no field for, and tools whose bytes change
+// miss the prompt cache. The given tools are left alone, since a WithParams func
+// may share them between calls.
+func fixSchemas(tools []sdk.ToolUnionParam) ([]sdk.ToolUnionParam, error) {
+	out := slices.Clone(tools)
+	for i, t := range out {
+		if t.OfTool == nil {
+			continue
+		}
+		raw, err := json.Marshal(t.OfTool.InputSchema)
+		if err != nil {
+			return nil, fmt.Errorf("anthropic: tool %q schema: %w", t.OfTool.Name, err)
+		}
+		var schema map[string]json.RawMessage // encoded with its keys sorted
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			return nil, fmt.Errorf("anthropic: tool %q schema: %w", t.OfTool.Name, err)
+		}
+		tool := *t.OfTool
+		tool.InputSchema = param.Override[sdk.ToolInputSchemaParam](schema)
+		out[i].OfTool = &tool
+	}
+	return out, nil
 }
