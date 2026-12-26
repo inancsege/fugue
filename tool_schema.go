@@ -47,6 +47,7 @@ type prop struct {
 	name     string
 	path     string // Go field path, for error messages
 	schema   json.RawMessage
+	field    reflect.StructField // its Index leads there from the outermost struct
 	required bool
 	depth    int  // how many embedded structs it was promoted through
 	tagged   bool // the name comes from the json tag
@@ -71,34 +72,32 @@ func structProps(t reflect.Type, path string, depth int, visited map[reflect.Typ
 	var props []prop
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		tag := parseJSONTag(f)
-		if tag.skip {
+		tag, promotes, ok := jsonField(f)
+		if !ok {
 			continue
 		}
 		fieldPath := path + "." + f.Name
 		if path == "" {
 			fieldPath = f.Name
 		}
-
-		elem, isPtr := f.Type, f.Type.Kind() == reflect.Pointer
-		if isPtr {
-			elem = elem.Elem()
-		}
-		// encoding/json fills an unexported embedded struct, but cannot
-		// allocate one behind a pointer.
-		if !f.IsExported() && (!f.Anonymous || isPtr || elem.Kind() != reflect.Struct) {
-			continue
-		}
 		if tag.invalid {
 			return nil, fmt.Errorf("fugue.Tool: field %q: the json name %q has characters that encoding/json does not accept in a name", fieldPath, tag.name)
 		}
-		if f.Anonymous && !tag.named && elem.Kind() == reflect.Struct {
+		if promotes {
+			if f.Tag.Get("fugueEnum") != "" {
+				return nil, fmt.Errorf("fugue.Tool: field %q: fugueEnum is only valid on string fields, not on an embedded struct", fieldPath)
+			}
+			elem, isPtr := f.Type, f.Type.Kind() == reflect.Pointer
+			if isPtr {
+				elem = elem.Elem()
+			}
 			promoted, err := structProps(elem, fieldPath, depth+1, visited)
 			if err != nil {
 				return nil, err
 			}
 			for _, p := range promoted {
 				p.required = p.required && !isPtr
+				p.field.Index = append([]int{i}, p.field.Index...)
 				props = append(props, p)
 			}
 			continue
@@ -112,10 +111,35 @@ func structProps(t reflect.Type, path string, depth int, visited map[reflect.Typ
 			name:     tag.name,
 			path:     fieldPath,
 			schema:   schema,
+			field:    f,
 			required: required && !tag.optional,
 			depth:    depth,
 			tagged:   tag.named,
 		})
+	}
+	return props, nil
+}
+
+// decodedProps lists the properties of t that encoding/json fills: of fields
+// that share a name, only one.
+func decodedProps(t reflect.Type, path string, visited map[reflect.Type]bool) ([]prop, error) {
+	all, err := structProps(t, path, 0, visited)
+	if err != nil {
+		return nil, err
+	}
+	winner := map[string]int{} // name → index into all
+	for i, p := range all {
+		if j, clash := winner[p.name]; !clash || p.beats(all[j]) {
+			winner[p.name] = i
+		}
+	}
+	var props []prop
+	for i, p := range all {
+		if winner[p.name] == i {
+			props = append(props, p)
+		} else if !all[winner[p.name]].beats(p) {
+			return nil, fmt.Errorf("fugue.Tool: field %q: more than one field is named %q in JSON; encoding/json would ignore them all", p.path, p.name)
+		}
 	}
 	return props, nil
 }
@@ -130,26 +154,12 @@ func structProps(t reflect.Type, path string, depth int, visited map[reflect.Typ
 // build — encoding/json sorts map keys alphabetically, and we want stable,
 // declaration-ordered output for readability.
 func structSchemaVisited(t reflect.Type, path string, visited map[reflect.Type]bool) (json.RawMessage, error) {
-	all, err := structProps(t, path, 0, visited)
+	props, err := decodedProps(t, path, visited)
 	if err != nil {
 		return nil, err
 	}
-	winner := map[string]int{} // name → index into all
-	for i, p := range all {
-		if j, clash := winner[p.name]; !clash || p.beats(all[j]) {
-			winner[p.name] = i
-		}
-	}
-	var props []prop
 	var required []string
-	for i, p := range all {
-		if winner[p.name] != i {
-			if !all[winner[p.name]].beats(p) {
-				return nil, fmt.Errorf("fugue.Tool: field %q: more than one field is named %q in JSON; encoding/json would ignore them all", p.path, p.name)
-			}
-			continue
-		}
-		props = append(props, p)
+	for _, p := range props {
 		if p.required {
 			required = append(required, p.name)
 		}
@@ -226,6 +236,12 @@ const (
 	anyJSON    = `{}` // allows every value
 	stringJSON = `{"type":"string"}`
 )
+
+// decodesItself reports whether a t has a say in how encoding/json decodes it.
+func decodesItself(t reflect.Type) bool {
+	p := reflect.PointerTo(t)
+	return p.Implements(jsonUnmarshalerType) || p.Implements(textUnmarshalerType)
+}
 
 // ownFormat returns the schema of a type that decodes itself, whatever it looks
 // like in Go: a string for netip.Addr or slog.Level, any JSON where the format
@@ -345,6 +361,22 @@ type jsonTag struct {
 	quoted   bool   // string: a number or boolean carried in a JSON string
 }
 
+// jsonField reads f's json tag. ok reports whether encoding/json fills f, and
+// promotes whether it fills the fields of f, an embedded struct, as if they were
+// its parent's.
+func jsonField(f reflect.StructField) (tag jsonTag, promotes, ok bool) {
+	elem, isPtr := f.Type, f.Type.Kind() == reflect.Pointer
+	if isPtr {
+		elem = elem.Elem()
+	}
+	embedded := f.Anonymous && elem.Kind() == reflect.Struct
+	// It fills an unexported embedded struct, but cannot allocate one behind a
+	// pointer.
+	tag = parseJSONTag(f)
+	ok = !tag.skip && (f.IsExported() || embedded && !isPtr)
+	return tag, embedded && !tag.named, ok
+}
+
 func parseJSONTag(f reflect.StructField) jsonTag {
 	tag := f.Tag.Get("json")
 	if tag == "-" {
@@ -369,18 +401,25 @@ func parseJSONTag(f reflect.StructField) jsonTag {
 	return out
 }
 
-// injectEnum inserts an "enum" key into a string schema. The enum is parsed
-// from a comma-separated list (the fugueEnum tag value); each value is
-// trimmed and emitted as a JSON string. Order is preserved from the tag.
-func injectEnum(schema json.RawMessage, tag string) json.RawMessage {
+// enumValues splits a fugueEnum tag, a comma-separated list, and trims each value.
+func enumValues(tag string) []string {
 	values := strings.Split(tag, ",")
+	for i, v := range values {
+		values[i] = strings.TrimSpace(v)
+	}
+	return values
+}
+
+// injectEnum inserts an "enum" key into a string schema. The values come from
+// the fugueEnum tag, in its order.
+func injectEnum(schema json.RawMessage, tag string) json.RawMessage {
 	var enumJSON strings.Builder
 	enumJSON.WriteString(`"enum":[`)
-	for i, v := range values {
+	for i, v := range enumValues(tag) {
 		if i > 0 {
 			enumJSON.WriteByte(',')
 		}
-		enumJSON.WriteString(jsonQuote(strings.TrimSpace(v)))
+		enumJSON.WriteString(jsonQuote(v))
 	}
 	enumJSON.WriteByte(']')
 

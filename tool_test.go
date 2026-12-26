@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -301,4 +302,217 @@ func TestTool_PanicsHelpfullyOnInterfaceIn(t *testing.T) {
 		}
 	}()
 	Tool("t", "d", func(context.Context, any) (struct{}, error) { return struct{}{}, nil })
+}
+
+type sorting struct {
+	Order string `json:"order,omitempty" fugueEnum:"asc"`
+}
+
+type filter struct {
+	Op string `json:"op" fugueEnum:"eq, ne"`
+}
+
+// filters also accepts a single filter, as models like to send.
+type filters []filter
+
+func (fs *filters) UnmarshalJSON(data []byte) error {
+	if data[0] == '{' {
+		data = slices.Concat([]byte("["), data, []byte("]"))
+	}
+	return json.Unmarshal(data, (*[]filter)(fs))
+}
+
+// loose is a string in any case.
+type loose string
+
+func (l *loose) UnmarshalText(text []byte) error {
+	*l = loose(strings.ToLower(string(text)))
+	return nil
+}
+
+// quoted is a string with a JSON format of its own.
+type quoted string
+
+func (q *quoted) UnmarshalJSON(data []byte) error { *q = quoted(data); return nil }
+
+// span is a string in JSON, so the model never hears of the enum in it.
+type span struct {
+	Unit string `fugueEnum:"s,m"`
+}
+
+func (s *span) UnmarshalText(text []byte) error { s.Unit = string(text); return nil }
+
+// defaulted is a string for which "" means something.
+type defaulted string
+
+func (d *defaulted) UnmarshalText(text []byte) error {
+	if *d = defaulted(text); *d == "" {
+		*d = "low"
+	}
+	return nil
+}
+
+// both embeds two types with a JSON format of their own. Neither is that of
+// both, which encoding/json therefore fills field by field.
+type both struct {
+	tidy
+	signed
+}
+
+type signed struct {
+	By string `json:"by,omitempty"`
+}
+
+func (signed) MarshalJSON() ([]byte, error)  { return []byte(`{}`), nil }
+func (*signed) UnmarshalJSON(_ []byte) error { return nil }
+
+// tidy is an input that puts itself in order.
+type tidy struct {
+	Mode string `json:"mode" fugueEnum:"read,write"`
+}
+
+func (in tidy) MarshalJSON() ([]byte, error) { return []byte(`{}`), nil }
+
+func (in *tidy) UnmarshalJSON(data []byte) error {
+	type plain tidy
+	if err := json.Unmarshal(data, (*plain)(in)); err != nil {
+		return err
+	}
+	if in.Mode = strings.ToLower(in.Mode); in.Mode == "" {
+		in.Mode = "read"
+	}
+	return nil
+}
+
+func TestTool_EnumGoesByTheDecodedInput(t *testing.T) {
+	own := Tool("t", "d", func(_ context.Context, in tidy) (string, error) { return in.Mode, nil })
+	twins := Tool("t", "d", func(_ context.Context, in struct {
+		A string `json:"ID,omitempty" fugueEnum:"x"`
+		B string `json:"id"`
+	}) (string, error) {
+		return in.B, nil
+	})
+	blank := Tool("t", "d", func(_ context.Context, in struct {
+		Unit string `json:"unit" fugueEnum:",cm"`
+	}) (string, error) {
+		return in.Unit, nil
+	})
+	leveled := Tool("t", "d", func(_ context.Context, in struct {
+		Level defaulted `json:"level" fugueEnum:"low,high"`
+	}) (string, error) {
+		return string(in.Level), nil
+	})
+	relaxed := Tool("t", "d", func(_ context.Context, in struct {
+		Level loose `json:"level" fugueEnum:"low,high"`
+	}) (string, error) {
+		return string(in.Level), nil
+	})
+	type embeds struct {
+		Free string `json:"free,omitempty"`
+		filter
+	}
+	pointer := Tool("t", "d", func(_ context.Context, in *embeds) (string, error) { return in.Op, nil })
+	inner := Tool("t", "d", func(_ context.Context, in struct {
+		Both both `json:"both"`
+	}) (string, error) {
+		return in.Both.Mode, nil
+	})
+	shadow := Tool("t", "d", func(_ context.Context, in struct {
+		sorting
+		Order string `json:"order" fugueEnum:"up,down"`
+	}) (string, error) {
+		return in.Order, nil
+	})
+	for _, tc := range []struct {
+		tool       ToolDef
+		args, want string
+		isError    bool
+	}{
+		{own, `{"mode":"WRITE"}`, `"write"`, false},
+		{own, `{"mode":""}`, `"read"`, false},
+		{own, `{"mode":"DELETE"}`, `not "delete"`, true},
+		{twins, `{"id":"free"}`, `"free"`, false},
+		{blank, `{"unit":""}`, `""`, false},
+		{blank, `{}`, `missing required arguments: unit`, true},
+		{leveled, `{"level":""}`, `"low"`, false},
+		{leveled, `{}`, `missing required arguments: level`, true},
+		{relaxed, `{"level":""}`, `""`, false},
+		{pointer, `{"op":"eq"}`, `"eq"`, false},
+		{pointer, `{"op":"","free":"x"}`, `missing required arguments: op`, true},
+		{pointer, `null`, `missing required arguments: op`, true},
+		{inner, `{"both":{"mode":"read"}}`, `"read"`, false},
+		{inner, `{"both":{"mode":"delete"}}`, `both.mode must be`, true},
+		{shadow, `{"order":"up"}`, `"up"`, false},
+		{shadow, `{"order":"asc"}`, `order must be one of "up", "down"`, true},
+		{shadow, `{"order":"","ORDER":"up"}`, `"up"`, false}, // the last one counts
+		{shadow, `{"order":"up","ORDER":""}`, `missing required arguments: order`, true},
+	} {
+		out, isError, err := tc.tool.Invoke(context.Background(), json.RawMessage(tc.args))
+		if err != nil || isError != tc.isError || !strings.Contains(string(out), tc.want) {
+			t.Errorf("%s: %s, isError %v, %v; want %s", tc.args, out, isError, err, tc.want)
+		}
+	}
+}
+
+// The schema tells the model which values are allowed, but nothing makes it
+// obey. A function that switches on the value would fall through, or worse.
+func TestTool_ValueOutsideEnumDoesNotRunTheTool(t *testing.T) {
+	type in struct {
+		sorting
+		One     *filter           `json:"one"`
+		Any     filters           `json:"any,omitempty"`
+		Level   loose             `json:"level,omitempty" fugueEnum:"low,high"`
+		Quoted  quoted            `json:"quoted,omitempty" fugueEnum:"a,b"`
+		Span    span              `json:"span,omitempty"`
+		Mode    string            `json:"mode" fugueEnum:"read,write"`
+		Sort    *string           `json:"sort" fugueEnum:"asc,desc"`
+		Filters []filter          `json:"filters,omitempty"`
+		ByName  map[string]filter `json:"by_name,omitempty"`
+		Free    string            `json:"free,omitempty"`
+	}
+	runs := 0
+	tool := Tool("t", "d", func(context.Context, in) (string, error) { runs++; return "ok", nil })
+	for _, tc := range []struct{ args, want string }{
+		{`{"mode":"read"}`, ""},
+		{`{"mode":"write","sort":"asc","filters":[{"op":"eq"},{"op":"ne"}],"by_name":{"a":{"op":"eq"}},"free":"delete"}`, ""},
+		{`{"mode":"read","sort":null,"filters":null,"by_name":null}`, ""},
+		{`{"MODE":"read"}`, ""},
+		{`{"mode":"delete"}`, `mode must be one of "read", "write", not "delete"`},
+		{`{"mode":""}`, `missing required arguments: mode`},
+		{`{"mode":"READ"}`, `mode must be`},
+		{`{"mode":"read","order":"up"}`, `arguments: order must be one of "asc"`}, // embedded
+		{`{"mode":"read","one":{"op":"like"},"one":{}}`, `one.op must be`},        // encoding/json merges these
+		{`{"mode":"read","filters":[{"op":null},{}],"one":{"op":""}}`, ""},        // not given
+		// Types that decode themselves: what counts is what they make of it.
+		{`{"mode":"read","level":"HIGH"}`, ""},
+		{`{"mode":"read","level":"medium","quoted":"c","span":"weeks"}`, ""},
+		{`{"mode":"read","any":{"op":"eq"}}`, ""},
+		{`{"mode":"read","any":{"op":"like"}}`, `any[0].op must be`},
+		{`{"Mode":"delete"}`, `mode must be`}, // encoding/json takes any case
+		{`{"mode":"read","sort":"up"}`, `sort must be one of "asc", "desc", not "up"`},
+		{`{"mode":"read","filters":[{"op":"eq"},{"op":"like"}]}`, `filters[1].op must be one of "eq", "ne", not "like"`},
+		{`{"mode":"read","by_name":{"b":{"op":"in"},"a":{"op":"like"}}}`, `by_name.a.op must be one of "eq", "ne", not "like"; by_name.b.op must be`},
+	} {
+		runs = 0
+		out, isError, err := tool.Invoke(context.Background(), json.RawMessage(tc.args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok := tc.want == ""; isError == ok || (runs == 1) != ok || !strings.Contains(string(out), tc.want) {
+			t.Errorf("%s: ran %d times, isError %v, said %s; want %q", tc.args, runs, isError, out, tc.want)
+		}
+	}
+}
+
+// A json.Number is a string in Go but usually a number in JSON.
+func TestTool_EnumOfNumbers(t *testing.T) {
+	type in struct {
+		N json.Number `json:"n" fugueEnum:"1,2"`
+	}
+	tool := Tool("t", "d", func(_ context.Context, in in) (string, error) { return in.N.String(), nil })
+	for args, wantErr := range map[string]bool{`{"n":1}`: false, `{"n":"2"}`: false, `{"n":3}`: true, `{"n":"3"}`: true} {
+		if out, isError, _ := tool.Invoke(context.Background(), json.RawMessage(args)); isError != wantErr {
+			t.Errorf("%s: isError = %v (%s), want %v", args, isError, out, wantErr)
+		}
+	}
 }

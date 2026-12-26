@@ -202,6 +202,13 @@ func TestReflect_FugueEnumOnNonStringPanics(t *testing.T) {
 	}
 }
 
+func TestReflect_FugueEnumOnEmbeddedStructPanics(t *testing.T) {
+	type In struct {
+		sorting `fugueEnum:"asc"`
+	}
+	expectReflectError(t, In{}, "fugueEnum is only valid on string fields")
+}
+
 func expectReflectError(t *testing.T, sample any, wantSubstr string) {
 	t.Helper()
 	_, err := reflectInputSchema(reflect.TypeOf(sample))
