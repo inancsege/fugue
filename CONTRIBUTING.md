@@ -3,7 +3,8 @@
 The repository holds two modules: the core at the root and the Anthropic
 adapter in `anthropic/`. Go commands cover one module at a time, so run these
 in both directories. CI runs the same checks on the latest Go release, and the
-first two on Go 1.23 as well.
+first two on the oldest one each module supports as well: Go 1.23 for the core,
+1.24 for the adapter.
 
 ```sh
 go vet ./...

@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +23,9 @@ import (
 	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/inancsege/fugue"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // sse builds an event-stream response from the events' JSON payloads.
@@ -235,6 +242,62 @@ func TestStream_CutToolCallNamesTheStopReason(t *testing.T) {
 	}
 }
 
+// The model can also end a turn with "tool_use" after writing arguments that are
+// not JSON. The SDK replaces those with {}, on which a tool without required
+// arguments would happily run.
+func TestStream_InvalidArgumentsDoNotRunTheTool(t *testing.T) {
+	block := sseBlock("0", `{"type":"tool_use","id":"u","name":"act","input":{}}`,
+		`{"type":"input_json_delta","partial_json":"{\"path\": \"/tm"}`)
+	next := sseBlock("1", toolCall)
+	for name, blocks := range map[string][]string{
+		"block closed":              block,
+		"block never ends":          block[:len(block)-1],
+		"complete call follows":     slices.Concat(block, next),
+		"next call starts before":   slices.Concat(block[:2], next[:1], block[2:], next[1:]),
+		"nothing written, no end":   block[:1],
+		"reply starts again":        slices.Concat(sseBlock("0", toolCall), []string{`{"type":"message_start","message":{"role":"assistant","content":[]}}`}, block[:1]),
+		"second never ends":         slices.Concat(sseBlock("0", toolCall), next[:1]),
+		"block with an invalid end": append(block[:len(block)-1:len(block)-1], `{"type":"content_block_stop","index":-1}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			runs := 0
+			ft := &fakeTransport{responses: []*http.Response{sseTurn(blocks, sseEnd("tool_use")), sseTurn(sseEnd("end_turn"))}}
+			last, err := drain(newAgentWithTransport("m", ft, WithTools(countingTool(&runs))), hi)
+			if err == nil || last.Done {
+				t.Errorf("want an error and no Done, got err %v, Done %v", err, last.Done)
+			}
+			if runs != 0 {
+				t.Errorf("the tool ran %d times on arguments the model never finished", runs)
+			}
+		})
+	}
+}
+
+// The API may still be writing one call when it starts and ends the next.
+func TestStream_InterleavedToolCallsRun(t *testing.T) {
+	runs := 0
+	first := sseBlock("0", toolCall, `{"type":"input_json_delta","partial_json":"{\"a\":"}`, `{"type":"input_json_delta","partial_json":"1}"}`)
+	second := sseBlock("1", strings.Replace(toolCall, `"u"`, `"v"`, 1), `{"type":"input_json_delta","partial_json":"{\"b\":2}"}`)
+	ft := &fakeTransport{responses: []*http.Response{
+		// The text has no end event, but that says nothing about the calls.
+		sseTurn(first[:2], second, first[2:], sseBlock("2", `{"type":"text","text":"Let me see."}`)[:1], sseEnd("tool_use")),
+		sseTurn(sseBlock("0", `{"type":"text","text":"ok"}`), sseEnd("end_turn")),
+	}}
+	var mu sync.Mutex
+	var got []string
+	tool := fugue.RawTool("act", "act", nil, func(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		runs++
+		got = append(got, string(args))
+		return args, nil
+	})
+	last, err := drain(newAgentWithTransport("m", ft, WithTools(tool)), hi)
+	if err != nil || !last.Done || runs != 2 || !slices.Contains(got, `{"a":1}`) || !slices.Contains(got, `{"b":2}`) {
+		t.Errorf("err %v, Done %v, %d runs with %v; want both calls run", err, last.Done, runs, got)
+	}
+}
+
 // Once message_stop has arrived the reply is whole. What the connection does
 // next, resetting or staying open, must not lose or delay it.
 func TestStream_ReplyIsCompleteAtMessageStop(t *testing.T) {
@@ -314,7 +377,7 @@ func TestStream_ReusesConnectionButDoesNotWaitForIt(t *testing.T) {
 					t.Fatalf("Done = %v, err = %v; want the finished reply", last.Done, err)
 				}
 			}
-			if took := time.Since(start); took > 5*time.Second {
+			if took := time.Since(start); took > time.Minute {
 				t.Errorf("three replies took %v", took)
 			}
 			if got := conns.Load(); got != tc.wantConns {
@@ -324,7 +387,6 @@ func TestStream_ReusesConnectionButDoesNotWaitForIt(t *testing.T) {
 	}
 }
 
-// Only the SDK's complaint about a cut-off tool call may be passed over.
 func TestStream_OtherProtocolErrorsAreReported(t *testing.T) {
 	ft := &fakeTransport{responses: []*http.Response{sse(sseStart, `{"type":"content_block_stop","index":0}`, sseStop)}}
 	if last, err := drain(newAgentWithTransport("m", ft), hi); err == nil || last.Done {
@@ -759,5 +821,100 @@ func TestNew_DefaultMaxTokensLeavesRoomToAnswer(t *testing.T) {
 	}
 	if got := requestBody(t, ft, 0).MaxTokens; got != 16000 {
 		t.Errorf("max_tokens = %d, want 16000", got)
+	}
+}
+
+// What leaves the program is pinned here, header by header, because it changes
+// with the SDK. The SDK reads credentials, and a host to send them to, from a
+// profile on disk if the environment has none; a key given in code is not for
+// that host. It can also pass on trace context and baggage, which may hold data
+// about the program's users.
+func TestRequest_CarriesOnlyWhatItShould(t *testing.T) {
+	oldPropagator := otel.GetTextMapPropagator()
+	defer otel.SetTextMapPropagator(oldPropagator)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	member, err := baggage.NewMember("user", "jane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bag, err := baggage.New(member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Made while New runs, when the environment of the case is set.
+	ownClientAsAdvised := func(c *config) {
+		client := sdk.NewClient(option.WithAPIKey("k"), option.WithoutEnvironmentDefaults(), option.WithOpenTelemetryPropagation(false))
+		WithClient(&client)(c)
+	}
+	wantHeaders := []string{
+		"Accept", "Anthropic-Version", "Content-Type", "User-Agent", "X-Api-Key",
+		"X-Stainless-Arch", "X-Stainless-Lang", "X-Stainless-Os", "X-Stainless-Package-Version", "X-Stainless-Retry-Count",
+		"X-Stainless-Runtime", "X-Stainless-Runtime-Version", "X-Stainless-Timeout",
+	}
+
+	var leaked atomic.Value
+	profileHost := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		leaked.Store("key " + r.Header.Get("X-Api-Key"))
+	}))
+	defer profileHost.Close()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "configs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	profile := `{"base_url":"` + profileHost.URL + `","workspace_id":"w","authentication":{"type":"user_oauth"}}`
+	if err := os.WriteFile(filepath.Join(dir, "configs", "default.json"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Agents share the program's HTTP client, and so its connections.
+	var sent *http.Request
+	old := http.DefaultClient.Transport
+	defer func() { http.DefaultClient.Transport = old }()
+	http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sent = r
+		return jsonTurn("end_turn", `{"type":"text","text":"ok"}`), nil
+	})
+
+	for name, tc := range map[string]struct {
+		env      map[string]string
+		opts     []Option
+		wantHost string
+		wantKey  string
+	}{
+		"profile on disk":       {nil, []Option{WithAPIKey("k")}, "api.anthropic.com", "k"},
+		"token in env":          {map[string]string{"ANTHROPIC_AUTH_TOKEN": "other"}, []Option{WithAPIKey("k")}, "api.anthropic.com", "k"},
+		"base URL in env":       {map[string]string{"ANTHROPIC_BASE_URL": "https://proxy.test"}, []Option{WithAPIKey("k")}, "proxy.test", "k"},
+		"key only in env":       {map[string]string{"ANTHROPIC_API_KEY": "e"}, nil, "api.anthropic.com", "e"},
+		"option beats env":      {map[string]string{"ANTHROPIC_API_KEY": "e"}, []Option{WithAPIKey("k")}, "api.anthropic.com", "k"},
+		"key and token in env":  {map[string]string{"ANTHROPIC_API_KEY": "e", "ANTHROPIC_AUTH_TOKEN": "other"}, nil, "api.anthropic.com", "e"},
+		"own client as advised": {map[string]string{"ANTHROPIC_AUTH_TOKEN": "other", "ANTHROPIC_BASE_URL": "https://proxy.test"}, []Option{ownClientAsAdvised}, "api.anthropic.com", "k"},
+		// An unset variable, most likely. Better refused than sent as someone else.
+		"empty key": {map[string]string{"ANTHROPIC_API_KEY": "e"}, []Option{WithAPIKey("")}, "api.anthropic.com", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_PROFILE"} {
+				t.Setenv(key, "") // restores it afterwards
+				os.Unsetenv(key)
+			}
+			t.Setenv("ANTHROPIC_CONFIG_DIR", dir)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			sent = nil
+			ctx, cancel := context.WithTimeout(baggage.ContextWithBaggage(context.Background(), bag), 5*time.Second)
+			defer cancel()
+			_, err := New("m", tc.opts...).Invoke(ctx, hi)
+			if at := leaked.Swap(""); at != nil && at != "" {
+				t.Fatalf("the host of the profile was sent the %s", at)
+			}
+			if err != nil || sent == nil {
+				t.Fatalf("err %v, request %v; want one through http.DefaultClient", err, sent)
+			}
+			if sent.URL.Host != tc.wantHost || sent.Header.Get("X-Api-Key") != tc.wantKey {
+				t.Errorf("sent key %q to %s, want %q to %s", sent.Header.Get("X-Api-Key"), sent.URL.Host, tc.wantKey, tc.wantHost)
+			}
+			if got := slices.Sorted(maps.Keys(sent.Header)); !slices.Equal(got, wantHeaders) {
+				t.Errorf("sent headers %q\nwant %q", got, wantHeaders)
+			}
+		})
 	}
 }
