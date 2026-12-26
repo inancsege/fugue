@@ -17,7 +17,13 @@ import (
 // without duplicating the input.
 //
 // Parallel panics if given no agents or a nil agent — both are programming
-// bugs. Parallel(a) runs a on its own, still without an input prefix.
+// bugs.
+//
+// One agent is an exception to the rest of this comment: Parallel(a) runs a
+// directly, still without an input prefix. So a receives the caller's slice
+// and not a clone, its errors are not wrapped in a *StageError, its panics are
+// not recovered, and Stream passes its frames through as they arrive. Code
+// that builds the list of agents at run time must expect both behaviours.
 //
 // Errors are fail-fast: the first non-nil error cancels sibling contexts and
 // is returned wrapped in a *StageError carrying the failing agent's index.
