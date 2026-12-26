@@ -256,8 +256,7 @@ final frame has `Done == true`. When `err` is non-nil, ignore `Delta`.
 
 [`anthropic/examples/streaming`](anthropic/examples/streaming/main.go) prints
 only the new text of each frame of an agent's reply. To do the same with a
-`Sequential` of two or more agents, use `ev.Delta[len(in):]`, because its frames
-begin with the input.
+`Sequential`, use `ev.Delta[len(in):]`, because its frames begin with the input.
 
 For mid-stream cancel — e.g. abort as soon as a stop word appears — use
 `iter.Pull2` to drive the iterator manually; calling the returned `stop` is
