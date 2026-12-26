@@ -6,7 +6,7 @@ replace github.com/inancsege/fugue => ..
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.38.0
-	github.com/inancsege/fugue v0.0.0-20260502085955-77837cedec90
+	github.com/inancsege/fugue v0.0.0-20260518173503-5a90c5f3c105
 )
 
 require (
