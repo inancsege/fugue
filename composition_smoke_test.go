@@ -164,6 +164,7 @@ func TestComposition_NestingLosesAndDuplicatesNothing(t *testing.T) {
 		return Router(func(context.Context, []Message) (string, error) { return "k", nil }, map[string]Agent{"k": a})
 	}
 	ab := Sequential(say("a"), say("b"))
+	one := Sequential(say("a"))
 
 	for _, tc := range []struct {
 		name  string
@@ -182,6 +183,11 @@ func TestComposition_NestingLosesAndDuplicatesNothing(t *testing.T) {
 		{"Seq(x,Seq(a,silent))", Sequential(say("x"), Sequential(say("a"), &streamlessAgent{})), "in x a"},
 		{"Par(Router(Seq(a,b)),y)", Parallel(route(ab), say("y")), "a b y"},
 		{"Router(Seq(a,b))", route(ab), "in a b"},
+		{"Seq(a)", one, "in a"},
+		{"Seq(x,Seq(a))", Sequential(say("x"), one), "in x a"},
+		{"Par(Seq(a),y)", Parallel(one, say("y")), "a y"},
+		{"Router(Seq(a))", route(one), "in a"},
+		{"Seq(x,Router(Seq(a)))", Sequential(say("x"), route(one)), "in x a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := []Message{msg(RoleUser, "in")}
