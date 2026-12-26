@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directories: ["/", "/anthropic"]
+    schedule:
+      interval: weekly
+    ignore:
+      # Needs Go 1.24. Remove this when the modules stop supporting Go 1.23.
+      - dependency-name: github.com/anthropics/anthropic-sdk-go
+        versions: [">=1.47.0"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

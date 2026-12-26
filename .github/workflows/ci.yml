@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request replaces its run; every commit on main keeps its own.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [".", anthropic]
+        go: ["1.23.x", stable]
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          # The files hashed here differ per job, or the jobs would share one
+          # cache and keep whatever the quickest of them saved.
+          cache-dependency-path: ${{ matrix.module }}/go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [".", anthropic]
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true # govulncheck also reports the toolchain's own bugs
+          cache-dependency-path: |
+            ${{ matrix.module }}/go.mod
+            .github/workflows/ci.yml
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - run: go mod tidy -diff
+      # Dependabot does not see these two versions. Raise them by hand when a new
+      # Go release needs it, here, in vulncheck.yml and in CONTRIBUTING.md.
+      - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  # Users build the adapter against the core version its go.mod names, not
+  # against this checkout. The replace directive hides a stale version from
+  # every other job.
+  published-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: anthropic
+    env:
+      GOFLAGS: -mod=mod
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: anthropic/go.sum
+      - run: go mod edit -dropreplace=github.com/inancsege/fugue
+      - run: go test -count=1 ./...

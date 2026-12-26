@@ -1,0 +1,30 @@
+name: Vulnerability check
+
+# New vulnerabilities appear without a commit. This is a workflow of its own
+# because GitHub disables a scheduled workflow after 60 days without activity,
+# and would take the pull request checks down with it.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [".", anthropic]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+        working-directory: ${{ matrix.module }}
