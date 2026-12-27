@@ -113,3 +113,22 @@ func TestAgentFunc_StreamYieldsErrorFromFunction(t *testing.T) {
 		t.Errorf("expected no successful frames before error, got %d", frameCount)
 	}
 }
+
+func TestAgentFunc_StreamOfNoOutputIsDone(t *testing.T) {
+	silent := AgentFunc(func(context.Context, []Message) ([]Message, error) { return nil, nil })
+	if got := runOne(context.Background(), "Stream", silent, nil); !got.done || got.err != nil {
+		t.Errorf("done %v, %v; want a last frame with Done", got.done, got.err)
+	}
+}
+
+func TestAgentFunc_StreamYieldsWhatWasProducedBeforeAFailure(t *testing.T) {
+	boom := errors.New("boom")
+	if got := runOne(context.Background(), "Stream", halfway(boom), nil); texts(got.out) != "half" || got.done || got.err != boom {
+		t.Errorf("last frame %q, done %v, then %v; want %q, false, %v", texts(got.out), got.done, got.err, "half", boom)
+	}
+
+	// A consumer that stops at that frame must not be called again.
+	for range halfway(boom).Stream(context.Background(), nil) {
+		break
+	}
+}

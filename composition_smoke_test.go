@@ -2,10 +2,16 @@ package fugue
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"iter"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Smoke test for cross-combinator composition. Catches the input-duplication
@@ -22,7 +28,6 @@ func TestComposition_SequentialOfParallel(t *testing.T) {
 	}
 
 	want := []Message{
-		msg(RoleUser, "hi"),
 		msg(RoleAssistant, "out-a"),
 		msg(RoleAssistant, "out-b"),
 		msg(RoleAssistant, "out-c"),
@@ -51,7 +56,6 @@ func TestComposition_SequentialOfRouter(t *testing.T) {
 	}
 
 	want := []Message{
-		msg(RoleUser, "hi"),
 		msg(RoleAssistant, "classified-as-a"),
 		msg(RoleAssistant, "answer-a"),
 	}
@@ -99,7 +103,7 @@ func TestComposition_SequentialOfToolUsingAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	// Sequential returns input + every stage's output. Find the formatter output.
+	// Sequential returns every stage's output. Find the formatter's.
 	found := false
 	for _, m := range out {
 		if len(m.Content) > 0 {
@@ -157,8 +161,42 @@ func texts(ms []Message) string {
 	return strings.Join(out, " ")
 }
 
-// Every way of nesting combinators must produce each message exactly once, and
-// Stream's terminal frame must equal what Invoke returns.
+// wrapper is a type like those that users put around an agent, for retries or
+// timeouts. The combinators cannot see what is in it.
+type wrapper struct{ Agent }
+
+// outcome is what an agent produced. For Stream that is its last frame, before
+// the error if there is one.
+type outcome struct {
+	out  []Message
+	done bool // whether Stream's last frame said so; true for Invoke without an error
+	err  error
+}
+
+// run gives the outcome of both of a's methods.
+func run(ctx context.Context, a Agent, in []Message) map[string]outcome {
+	return map[string]outcome{"Invoke": runOne(ctx, "Invoke", a, in), "Stream": runOne(ctx, "Stream", a, in)}
+}
+
+func runOne(ctx context.Context, method string, a Agent, in []Message) (got outcome) {
+	if method == "Invoke" {
+		got.out, got.err = a.Invoke(ctx, in)
+		got.done = got.err == nil
+		return got
+	}
+	for ev, err := range a.Stream(ctx, in) {
+		if err != nil {
+			got.err = err
+			break
+		}
+		got.out, got.done = ev.Delta, ev.Done
+	}
+	return got
+}
+
+// Every way of nesting combinators must produce each message exactly once and
+// never the input, also through a type of the user's own, and Stream's terminal
+// frame must equal what Invoke returns.
 func TestComposition_NestingLosesAndDuplicatesNothing(t *testing.T) {
 	route := func(a Agent) Agent {
 		return Router(func(context.Context, []Message) (string, error) { return "k", nil }, map[string]Agent{"k": a})
@@ -171,47 +209,35 @@ func TestComposition_NestingLosesAndDuplicatesNothing(t *testing.T) {
 		agent Agent
 		want  string
 	}{
-		{"Seq(a,b)", ab, "in a b"},
-		{"Seq(x,Seq(a,b))", Sequential(say("x"), ab), "in x a b"},
-		{"Seq(Seq(a,b),x)", Sequential(ab, say("x")), "in a b x"},
-		{"Seq(x,Router(Seq(a,b)))", Sequential(say("x"), route(ab)), "in x a b"},
-		{"Seq(x,Router(Router(Seq(a,b))))", Sequential(say("x"), route(route(ab))), "in x a b"},
-		{"Seq(x,Par(Seq(a,b),y))", Sequential(say("x"), Parallel(ab, say("y"))), "in x a b y"},
+		{"Seq(a,b)", ab, "a b"},
+		{"Seq(x,Seq(a,b))", Sequential(say("x"), ab), "x a b"},
+		{"Seq(Seq(a,b),x)", Sequential(ab, say("x")), "a b x"},
+		{"Seq(x,Router(Seq(a,b)))", Sequential(say("x"), route(ab)), "x a b"},
+		{"Seq(x,Router(Router(Seq(a,b))))", Sequential(say("x"), route(route(ab))), "x a b"},
+		{"Seq(x,Par(Seq(a,b),y))", Sequential(say("x"), Parallel(ab, say("y"))), "x a b y"},
 		{"Par(Seq(a,b),y)", Parallel(ab, say("y")), "a b y"},
 		{"Par(Seq(a,b))", Parallel(ab), "a b"},
 		{"Par(Router(Seq(a,b)))", Parallel(route(ab)), "a b"},
-		{"Seq(x,Seq(a,silent))", Sequential(say("x"), Sequential(say("a"), &streamlessAgent{})), "in x a"},
+		{"Seq(x,Seq(a,silent))", Sequential(say("x"), Sequential(say("a"), &streamlessAgent{})), "x a"},
 		{"Par(Router(Seq(a,b)),y)", Parallel(route(ab), say("y")), "a b y"},
-		{"Router(Seq(a,b))", route(ab), "in a b"},
-		{"Seq(a)", one, "in a"},
-		{"Seq(x,Seq(a))", Sequential(say("x"), one), "in x a"},
+		{"Router(Seq(a,b))", route(ab), "a b"},
+		{"Seq(a)", one, "a"},
+		{"Seq(x,Seq(a))", Sequential(say("x"), one), "x a"},
 		{"Par(Seq(a),y)", Parallel(one, say("y")), "a y"},
-		{"Router(Seq(a))", route(one), "in a"},
-		{"Seq(x,Router(Seq(a)))", Sequential(say("x"), route(one)), "in x a"},
+		{"Router(Seq(a))", route(one), "a"},
+		{"Seq(x,Router(Seq(a)))", Sequential(say("x"), route(one)), "x a"},
+		{"Router(a)", route(say("a")), "a"},
+		{"wrapped Seq(a,b)", wrapper{ab}, "a b"},
+		{"Seq(x,wrapped Seq(a,b),y)", Sequential(say("x"), wrapper{ab}, say("y")), "x a b y"},
+		{"Seq(x,Router(wrapped Seq(a,b)))", Sequential(say("x"), route(wrapper{ab})), "x a b"},
+		{"Par(wrapped Seq(a,b),y)", Parallel(wrapper{ab}, say("y")), "a b y"},
+		{"Seq(x,wrapped Router(Seq(a,b)))", Sequential(say("x"), wrapper{route(ab)}), "x a b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			in := []Message{msg(RoleUser, "in")}
-
-			out, err := tc.agent.Invoke(context.Background(), in)
-			if err != nil {
-				t.Fatalf("Invoke: %v", err)
-			}
-			if got := texts(out); got != tc.want {
-				t.Errorf("Invoke = %q, want %q", got, tc.want)
-			}
-
-			var last Event[[]Message]
-			for ev, err := range tc.agent.Stream(context.Background(), in) {
-				if err != nil {
-					t.Fatalf("Stream: %v", err)
+			for method, got := range run(context.Background(), tc.agent, []Message{msg(RoleUser, "in")}) {
+				if got.err != nil || !got.done || texts(got.out) != tc.want {
+					t.Errorf("%s = %q, done %v, %v; want %q", method, texts(got.out), got.done, got.err, tc.want)
 				}
-				last = ev
-			}
-			if !last.Done {
-				t.Error("last frame should have Done=true")
-			}
-			if got := texts(last.Delta); got != tc.want {
-				t.Errorf("Stream terminal frame = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -256,5 +282,133 @@ func TestCombinators_PanicOnNilAgent(t *testing.T) {
 			}()
 			build()
 		})
+	}
+}
+
+func TestCombinators_StartNothingAfterTheDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	var ran atomic.Int32
+	spy := AgentFunc(func(context.Context, []Message) ([]Message, error) { ran.Add(1); return nil, nil })
+	for name, a := range map[string]Agent{
+		"Sequential":            Sequential(spy, spy),
+		"Parallel":              Parallel(spy, spy),
+		"Parallel of one agent": Parallel(spy),
+		"Router":                Router(func(context.Context, []Message) (string, error) { return "k", nil }, map[string]Agent{"k": spy}),
+	} {
+		for method, got := range run(ctx, a, nil) {
+			if !errors.Is(got.err, context.DeadlineExceeded) {
+				t.Errorf("%s.%s: err = %v, want DeadlineExceeded", name, method, got.err)
+			}
+		}
+	}
+	if n := ran.Load(); n != 0 {
+		t.Errorf("%d agents ran", n)
+	}
+}
+
+// A server builds its agents once and uses them for every request.
+func TestCombinators_ConcurrentUseIsSafe(t *testing.T) {
+	echo := AgentFunc(func(_ context.Context, in []Message) ([]Message, error) { return in[:1:1], nil })
+	for name, tc := range map[string]struct {
+		agent Agent
+		want  string
+	}{
+		"Sequential":                 {Sequential(echo, echo), "%[1]s %[1]s"},
+		"Parallel":                   {Parallel(echo, echo), "%[1]s %[1]s"},
+		"Sequential(echo, Parallel)": {Sequential(echo, Parallel(echo, echo)), "%[1]s %[1]s %[1]s"},
+		"Parallel(echo, Sequential)": {Parallel(echo, Sequential(echo, echo)), "%[1]s %[1]s %[1]s"},
+		"Parallel(Parallel of one)":  {Parallel(Parallel(echo)), "%[1]s"},
+	} {
+		var wg sync.WaitGroup
+		for i := range 20 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				request := fmt.Sprintf("request-%d", i)
+				for method, got := range run(context.Background(), tc.agent, []Message{msg(RoleUser, request)}) {
+					if want := fmt.Sprintf(tc.want, request); got.err != nil || !got.done || texts(got.out) != want {
+						t.Errorf("%s.%s = %q, done %v, %v; want %q", name, method, texts(got.out), got.done, got.err, want)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+}
+
+// Stream only prepares; a sequence that nobody reads costs nothing.
+func TestCombinators_StreamRunsNothingUntilRead(t *testing.T) {
+	ran := false
+	spy := AgentFunc(func(context.Context, []Message) ([]Message, error) { ran = true; return nil, nil })
+	for name, a := range map[string]Agent{"AgentFunc": spy, "Sequential": Sequential(spy), "Parallel": Parallel(spy, say("a"))} {
+		ran = false
+		stream := a.Stream(context.Background(), nil)
+		if ran {
+			t.Errorf("%s ran before anything was read from the stream", name)
+		}
+		for range stream {
+		}
+		if !ran {
+			t.Errorf("%s did not run", name)
+		}
+	}
+}
+
+// Without the caller's context an agent would not know its deadline.
+func TestCombinators_PassTheContextOn(t *testing.T) {
+	type key struct{}
+	check := func(ctx context.Context) error {
+		if ctx.Value(key{}) == nil {
+			return errors.New("got another context than the caller's")
+		}
+		return nil
+	}
+	ctx := context.WithValue(context.Background(), key{}, "marked")
+
+	spy := AgentFunc(func(ctx context.Context, _ []Message) ([]Message, error) { return nil, check(ctx) })
+	decide := func(ctx context.Context, _ []Message) (string, error) { return "k", check(ctx) }
+	for name, a := range map[string]Agent{
+		"AgentFunc":  spy,
+		"Sequential": Sequential(spy, spy),
+		"Parallel":   Parallel(spy, spy),
+		"Router":     Router(decide, map[string]Agent{"k": spy}),
+	} {
+		for method, got := range run(ctx, a, nil) {
+			if got.err != nil {
+				t.Errorf("%s.%s: %v", name, method, got.err)
+			}
+		}
+	}
+
+	for _, tool := range []ToolDef{
+		Tool("Tool", "d", func(ctx context.Context, _ struct{}) (string, error) { return "", check(ctx) }),
+		RawTool("RawTool", "d", nil, func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) { return nil, check(ctx) }),
+	} {
+		if out, isErr, err := tool.Invoke(ctx, json.RawMessage(`{}`)); isErr || err != nil {
+			t.Errorf("%s: %s %v", tool.Name(), out, err)
+		}
+	}
+}
+
+// Nil is null in JSON, and an empty list is not.
+func TestComposition_EmptyInputStaysAsItIs(t *testing.T) {
+	for _, input := range [][]Message{nil, {}} {
+		sees := AgentFunc(func(_ context.Context, in []Message) ([]Message, error) {
+			if (in == nil) != (input == nil) {
+				return nil, fmt.Errorf("got %#v, want %#v", in, input)
+			}
+			return nil, nil
+		})
+		for name, a := range map[string]Agent{"Sequential": Sequential(sees, sees), "Parallel": Parallel(sees, sees)} {
+			if _, err := a.Invoke(context.Background(), input); err != nil {
+				t.Errorf("%s: Invoke: %v", name, err)
+			}
+			for _, err := range a.Stream(context.Background(), input) {
+				if err != nil {
+					t.Errorf("%s: Stream: %v", name, err)
+				}
+			}
+		}
 	}
 }

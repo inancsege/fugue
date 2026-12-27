@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -188,6 +189,34 @@ func TestStream_EndingBeforeMessageStopIsAnError(t *testing.T) {
 	}
 }
 
+// The connection's own error says whether to try again.
+func TestStream_BrokenConnectionSurfacesItsError(t *testing.T) {
+	reset := errors.New("connection reset")
+	resp := sseTurn(sseBlock("0", `{"type":"text","text":"half an ans"}`))
+	resp.Body = io.NopCloser(io.MultiReader(resp.Body, iotest.ErrReader(reset)))
+	last, err := drain(newAgentWithTransport("m", &fakeTransport{responses: []*http.Response{resp}}), hi)
+	if !errors.Is(err, reset) || last.Done {
+		t.Errorf("Done = %v, err = %v; want the connection's error", last.Done, err)
+	}
+}
+
+// A reply with a part missing would look like a whole one.
+func TestUnknownReplyBlockIsAnError(t *testing.T) {
+	const block = `{"type":"server_tool_use","id":"s","name":"web_search","input":{}}`
+	text := `{"type":"text","text":"ok"}`
+	_, invokeErr := newAgentWithTransport("m", &fakeTransport{responses: []*http.Response{
+		jsonTurn("end_turn", block+","+text),
+	}}).Invoke(context.Background(), hi)
+	_, streamErr := drain(newAgentWithTransport("m", &fakeTransport{responses: []*http.Response{
+		sseTurn(sseBlock("0", block), sseBlock("1", text), sseEnd("end_turn")),
+	}}), hi)
+	for name, err := range map[string]error{"Invoke": invokeErr, "Stream": streamErr} {
+		if err == nil || !strings.Contains(err.Error(), `"server_tool_use"`) {
+			t.Errorf("%s err = %v, want it to name the block's type", name, err)
+		}
+	}
+}
+
 // A tool call is only complete when the model stopped in order to make it.
 // Cut off by max_tokens, its arguments may be truncated.
 func TestTools_IncompleteToolCallIsNotRun(t *testing.T) {
@@ -195,16 +224,65 @@ func TestTools_IncompleteToolCallIsNotRun(t *testing.T) {
 	for _, reason := range []string{"max_tokens", "refusal", "end_turn", "model_context_window_exceeded"} {
 		t.Run(reason, func(t *testing.T) {
 			runs := 0
-			invoke := &fakeTransport{responses: []*http.Response{jsonTurn(reason, block)}}
-			if _, err := newAgentWithTransport("m", invoke, WithTools(countingTool(&runs))).Invoke(context.Background(), hi); err == nil {
-				t.Error("Invoke: expected an error")
+			want, other := ErrIncomplete, ErrRefusal
+			if reason == "refusal" {
+				want, other = other, want
 			}
-			stream := &fakeTransport{responses: []*http.Response{sseTurn(sseBlock("0", block), sseEnd(reason))}}
-			if _, err := drain(newAgentWithTransport("m", stream, WithTools(countingTool(&runs))), hi); err == nil {
-				t.Error("Stream: expected an error")
+			for name, opts := range map[string][]Option{"own tool": {WithTools(countingTool(&runs))}, "caller's tool": nil} {
+				invoke := &fakeTransport{responses: []*http.Response{jsonTurn(reason, block)}}
+				out, err := newAgentWithTransport("m", invoke, opts...).Invoke(context.Background(), hi)
+				if !errors.Is(err, want) || errors.Is(err, other) || len(out) != 0 {
+					t.Errorf("%s: Invoke returned %v, err %v; want no call without a result, and %v", name, out, err, want)
+				}
+				stream := &fakeTransport{responses: []*http.Response{sseTurn(sseBlock("0", block), sseEnd(reason))}}
+				if _, err := drain(newAgentWithTransport("m", stream, opts...), hi); !errors.Is(err, want) || errors.Is(err, other) {
+					t.Errorf("%s: Stream: err = %v, want %v", name, err, want)
+				}
 			}
 			if runs != 0 {
 				t.Errorf("tool ran %d times on an incomplete call", runs)
+			}
+		})
+	}
+}
+
+// The next stage of a pipeline must not take a cut-off reply for an answer. A
+// caller may still have a use for it, so it comes with the error.
+func TestIncompleteReplyIsAnError(t *testing.T) {
+	const text = `{"type":"text","text":"half an ans"}`
+	for reason, complete := range map[string]bool{
+		"end_turn": true, "stop_sequence": true, "tool_use": true,
+		"max_tokens": false, "model_context_window_exceeded": false, "pause_turn": false, "a_new_reason": false, "": false,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			reported := 0
+			opts := []Option{WithTools(countingTool(new(int))), WithOnResponse(func(context.Context, *sdk.Message) { reported++ })}
+			invoke := &fakeTransport{responses: []*http.Response{jsonTurn("tool_use", toolCall), jsonTurn(reason, text)}}
+			out, invokeErr := newAgentWithTransport("m", invoke, opts...).Invoke(context.Background(), hi)
+			stream := &fakeTransport{responses: []*http.Response{
+				sseTurn(sseBlock("0", toolCall), sseEnd("tool_use")), sseTurn(sseBlock("0", text), sseEnd(reason)),
+			}}
+			last, streamErr := drain(newAgentWithTransport("m", stream, opts...), hi)
+
+			for name, got := range map[string]struct {
+				out []fugue.Message
+				err error
+			}{"Invoke": {out, invokeErr}, "Stream": {last.Delta, streamErr}} {
+				if len(got.out) != 3 || asText(got.out[2]) != "half an ans" || got.out[2].Name != reason {
+					t.Errorf("%s returned %v, want the call, its result and the text", name, got.out)
+				}
+				if complete && got.err != nil {
+					t.Errorf("%s err = %v, want none", name, got.err)
+				}
+				if !complete && (!errors.Is(got.err, ErrIncomplete) || !strings.Contains(got.err.Error(), fmt.Sprintf("%q", reason))) {
+					t.Errorf("%s err = %v, want ErrIncomplete naming %q", name, got.err, reason)
+				}
+			}
+			if last.Done != complete {
+				t.Errorf("Done = %v, want %v", last.Done, complete)
+			}
+			if reported != 4 {
+				t.Errorf("WithOnResponse saw %d replies, want 4: a cut-off one is billed too", reported)
 			}
 		})
 	}
@@ -388,7 +466,7 @@ func TestStream_ReusesConnectionButDoesNotWaitForIt(t *testing.T) {
 }
 
 func TestStream_OtherProtocolErrorsAreReported(t *testing.T) {
-	ft := &fakeTransport{responses: []*http.Response{sse(sseStart, `{"type":"content_block_stop","index":0}`, sseStop)}}
+	ft := &fakeTransport{responses: []*http.Response{sseTurn([]string{`{"type":"content_block_stop","index":0}`}, sseEnd("end_turn"))}}
 	if last, err := drain(newAgentWithTransport("m", ft), hi); err == nil || last.Done {
 		t.Errorf("Done = %v, err = %v; want an error for a block that never started", last.Done, err)
 	}
@@ -533,7 +611,7 @@ func TestInvoke_ReturnsWhatWasProducedBeforeAFailure(t *testing.T) {
 		}}, countingTool(new(int)), 2},
 		"refusal": {[]*http.Response{jsonTurn("tool_use", toolCall), jsonTurn("refusal", "")}, countingTool(new(int)), 2},
 		"tool transport error": {[]*http.Response{jsonTurn("tool_use", toolCall)},
-			fugue.Tool("act", "act", func(context.Context, struct{}) (chan int, error) { return nil, nil }), 1},
+			fugue.Tool("act", "act", func(context.Context, struct{}) (chan int, error) { return nil, nil }), 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ft := &fakeTransport{responses: tc.responses}
@@ -545,8 +623,249 @@ func TestInvoke_ReturnsWhatWasProducedBeforeAFailure(t *testing.T) {
 	}
 }
 
-// Frames belong to the consumer, who may keep them. Later turns must neither
-// change them nor drop the turns before.
+// What a tool did cannot be undone, so its result must not be lost because
+// another one failed or the caller gave up. And with a result for every call,
+// which the API insists on, the conversation can go on from there.
+func TestTools_FinishedResultsSurviveAFailedTurn(t *testing.T) {
+	calls := []string{`{"type":"tool_use","id":"a","name":"pay","input":{}}`, `{"type":"tool_use","id":"b","name":"act","input":{}}`}
+	invoke := func(ctx context.Context, a fugue.Agent) ([]fugue.Message, error) { return a.Invoke(ctx, hi) }
+	stream := func(ctx context.Context, a fugue.Agent) (last []fugue.Message, err error) {
+		for ev, err := range a.Stream(ctx, hi) {
+			if err != nil {
+				return last, err
+			}
+			if ev.Done {
+				t.Error("a failed turn must not report Done")
+			}
+			last = ev.Delta
+		}
+		return last, nil
+	}
+	for name, tc := range map[string]struct {
+		act         func(cancel func()) fugue.ToolDef // cancel waits until pay has run
+		err, result string                            // what the error must mention, and the result of act
+	}{
+		"cancelled": {func(cancel func()) fugue.ToolDef {
+			return fugue.RawTool("act", "act", nil, func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+				cancel()
+				return nil, ctx.Err()
+			})
+		}, "context canceled", "context canceled"},
+		"no result": {func(func()) fugue.ToolDef {
+			return fugue.Tool("act", "act", func(context.Context, struct{}) (chan int, error) { return nil, nil })
+		}, "unsupported type: chan int", "no result: the tool had an internal error"},
+	} {
+		for how, run := range map[string]func(context.Context, fugue.Agent) ([]fugue.Message, error){"Invoke": invoke, "Stream": stream} {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				paid := make(chan struct{})
+				pay := fugue.RawTool("pay", "pay", nil, func(context.Context, json.RawMessage) (json.RawMessage, error) {
+					close(paid)
+					return json.RawMessage(`"paid"`), nil
+				})
+				first := map[string]*http.Response{
+					"Invoke": jsonTurn("tool_use", strings.Join(calls, ",")),
+					"Stream": sseTurn(sseBlock("0", calls[0]), sseBlock("1", calls[1]), sseEnd("tool_use")),
+				}[how]
+				ft := &fakeTransport{responses: []*http.Response{first, jsonTurn("end_turn", `{"type":"text","text":"ok"}`)}}
+				a := newAgentWithTransport("m", ft, WithTools(pay, tc.act(func() { <-paid; cancel() })))
+				out, err := run(ctx, a)
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Errorf("err = %v, want it to mention %q", err, tc.err)
+				}
+				if len(out) != 3 || out[1].ToolCallID != "a" || out[1].IsError || asText(out[1]) != `"paid"` {
+					t.Fatalf("got %v, want the calls, what pay returned, and a result for act", out)
+				}
+				if got := asText(out[2]); out[2].ToolCallID != "b" || !out[2].IsError || got != tc.result {
+					t.Errorf("result of act = %+v, want the error %q", out[2], tc.result)
+				}
+
+				if _, err := a.Invoke(context.Background(), slices.Concat(hi, out)); err != nil {
+					t.Fatal(err)
+				}
+				var answered []any
+				for _, block := range requestBody(t, ft, 1).Messages[2].Content {
+					answered = append(answered, block["tool_use_id"])
+				}
+				if fmt.Sprint(answered) != "[a b]" {
+					t.Errorf("the next request has results for %v, want [a b]", answered)
+				}
+			})
+		}
+	}
+}
+
+// A tool may send an email. After a deadline nobody waits for it, but the
+// conversation can go on from there only with a result for the call.
+func TestTools_NotStartedOnceCancelled(t *testing.T) {
+	for _, method := range []string{"Invoke", "Stream"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		runs := 0
+		response := map[string]*http.Response{
+			"Invoke": jsonTurn("tool_use", toolCall),
+			"Stream": sseTurn(sseBlock("0", toolCall), sseEnd("tool_use")),
+		}[method]
+		a := newAgentWithTransport("m", &fakeTransport{responses: []*http.Response{response}},
+			WithTools(countingTool(&runs)), WithOnResponse(func(context.Context, *sdk.Message) { cancel() }))
+
+		var out []fugue.Message
+		var err error
+		if method == "Invoke" {
+			out, err = a.Invoke(ctx, hi)
+		} else {
+			for ev, e := range a.Stream(ctx, hi) {
+				if err = e; err == nil {
+					out = ev.Delta
+				}
+			}
+		}
+		if !errors.Is(err, context.Canceled) || runs != 0 {
+			t.Errorf("%s: err = %v and %d tools ran, want context.Canceled and none", method, err, runs)
+		}
+		if len(out) != 2 || out[1].ToolCallID != "u" || !out[1].IsError || !strings.Contains(asText(out[1]), "not run: "+context.Canceled.Error()) {
+			t.Errorf("%s returned %v, want the call and a result that says it was not run", method, out)
+		}
+	}
+}
+
+// The API would not take a result without an ID, but the tool has run.
+func TestTools_ResultsSurviveARequestThatCannotBeBuilt(t *testing.T) {
+	call := strings.Replace(toolCall, `"u"`, `""`, 1)
+	runs := 0
+	invoke := &fakeTransport{responses: []*http.Response{jsonTurn("tool_use", call), jsonTurn("end_turn", "")}}
+	out, invokeErr := newAgentWithTransport("m", invoke, WithTools(countingTool(&runs))).Invoke(context.Background(), hi)
+	stream := &fakeTransport{responses: []*http.Response{sseTurn(sseBlock("0", call), sseEnd("tool_use")), sseTurn(sseEnd("end_turn"))}}
+	last, streamErr := drain(newAgentWithTransport("m", stream, WithTools(countingTool(&runs))), hi)
+	if invokeErr == nil || streamErr == nil || len(out) != 2 || len(last.Delta) != 2 || last.Done || runs != 2 {
+		t.Errorf("Invoke: %v, %v; Stream: %+v, %v; want the call, its result and an error from both", out, invokeErr, last, streamErr)
+	}
+	if len(invoke.requests) != 1 || len(stream.requests) != 1 {
+		t.Errorf("%d and %d requests, want 1 each", len(invoke.requests), len(stream.requests))
+	}
+}
+
+// unencodable is an output that fails to become JSON.
+type unencodable struct{ err error }
+
+func (u unencodable) MarshalJSON() ([]byte, error) { return nil, u.err }
+
+// The results do not say what went wrong, so the error has to, for each tool.
+func TestTools_EveryInternalErrorIsReturned(t *testing.T) {
+	errOne, errTwo := errors.New("one"), errors.New("two")
+	calls := []string{`{"type":"tool_use","id":"a","name":"one","input":{}}`, `{"type":"tool_use","id":"b","name":"two","input":{}}`}
+	for _, cancelled := range []bool{false, true} {
+		for _, method := range []string{"Invoke", "Stream"} {
+			// The timeout just stops a regression from hanging the test.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			meet := make(chan struct{})
+			fails := func(name string, err error) fugue.ToolDef {
+				return fugue.Tool(name, "d", func(ctx context.Context, _ struct{}) (unencodable, error) {
+					select { // wait for the other tool, which might not start once cancelled
+					case meet <- struct{}{}:
+					case <-meet:
+					case <-ctx.Done():
+					}
+					if cancelled {
+						cancel()
+					}
+					return unencodable{err}, nil
+				})
+			}
+			response := map[string]*http.Response{
+				"Invoke": jsonTurn("tool_use", strings.Join(calls, ",")),
+				"Stream": sseTurn(sseBlock("0", calls[0]), sseBlock("1", calls[1]), sseEnd("tool_use")),
+			}[method]
+			a := newAgentWithTransport("m", &fakeTransport{responses: []*http.Response{response}}, WithTools(fails("one", errOne), fails("two", errTwo)))
+			var err error
+			if method == "Invoke" {
+				_, err = a.Invoke(ctx, hi)
+			} else {
+				for _, err = range a.Stream(ctx, hi) {
+				}
+			}
+			if !errors.Is(err, errOne) || !errors.Is(err, errTwo) || errors.Is(err, context.Canceled) != cancelled {
+				t.Errorf("%s, cancelled %v: err = %v; want the errors of both tools", method, cancelled, err)
+			}
+		}
+	}
+}
+
+// Someone who wants to approve a call stops at the frame that has it.
+func TestStream_StoppingAtACallDoesNotRunIt(t *testing.T) {
+	for stopAt, done := 1, false; !done; stopAt++ {
+		if stopAt > 20 {
+			t.Fatal("no frame has the result")
+		}
+		runs, frames := 0, 0
+		ft := &fakeTransport{responses: []*http.Response{sseTurn(sseBlock("0", toolCall), sseEnd("tool_use"))}}
+		for ev, err := range newAgentWithTransport("m", ft, WithTools(countingTool(&runs))).Stream(context.Background(), hi) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if frames++; frames == stopAt {
+				done = len(ev.Delta) > 1 // it has the result
+				break
+			}
+		}
+		if !done && runs != 0 {
+			t.Errorf("stopped at frame %d, before the result, and the tool ran", stopAt)
+		}
+	}
+}
+
+func TestTools_NotStartedOnceAnotherCancelled(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // or they might all start at once
+	ctx, cancel := context.WithCancel(context.Background())
+	var runs atomic.Int32
+	stop := fugue.RawTool("stop", "stop", nil, func(context.Context, json.RawMessage) (json.RawMessage, error) {
+		runs.Add(1)
+		cancel()
+		return nil, nil
+	})
+	calls := strings.Repeat(`{"type":"tool_use","id":"u","name":"stop","input":{}},`, 20)
+	ft := &fakeTransport{responses: []*http.Response{jsonTurn("tool_use", strings.TrimSuffix(calls, ","))}}
+	out, err := newAgentWithTransport("m", ft, WithTools(stop)).Invoke(ctx, hi)
+	if !errors.Is(err, context.Canceled) || len(out) != 21 || runs.Load() > 10 {
+		t.Errorf("err = %v, %d messages, %d tools ran; want context.Canceled, 21 and hardly any", err, len(out), runs.Load())
+	}
+}
+
+// Results must not wait for a turn that may take long, or fail.
+func TestStream_ToolResultsArriveBeforeTheNextTurn(t *testing.T) {
+	responses := func() []*http.Response {
+		return []*http.Response{sseTurn(sseBlock("0", toolCall), sseEnd("tool_use")), {
+			StatusCode: 400, Header: http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"no"}}`)),
+		}}
+	}
+	hasResult := func(ev fugue.Event[[]fugue.Message]) bool {
+		return len(ev.Delta) == 2 && asText(ev.Delta[1]) == `"ok"`
+	}
+
+	ft := &fakeTransport{responses: responses()}
+	last, err := drain(newAgentWithTransport("m", ft, WithTools(countingTool(new(int)))), hi)
+	if err == nil || last.Done || !hasResult(last) {
+		t.Errorf("last frame = %+v, err = %v; want the call and its result, not Done, and an error", last, err)
+	}
+
+	ft = &fakeTransport{responses: responses()}
+	for ev, err := range newAgentWithTransport("m", ft, WithTools(countingTool(new(int)))).Stream(context.Background(), hi) {
+		if err != nil {
+			t.Fatalf("err = %v before the result", err)
+		}
+		if hasResult(ev) {
+			break
+		}
+	}
+	if len(ft.requests) != 1 {
+		t.Errorf("%d requests, want 1: the consumer stopped at the result", len(ft.requests))
+	}
+}
+
+// Frames belong to the consumer, who may keep them and append to them. Later
+// turns must neither change them nor drop the turns before.
 func TestStream_FramesStayValidAndGrow(t *testing.T) {
 	ft := &fakeTransport{}
 	for range 6 {
@@ -560,11 +879,12 @@ func TestStream_FramesStayValidAndGrow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n := len(frames); n > 0 && len(ev.Delta) < len(frames[n-1]) {
+		if n := len(frames); n > 0 && len(ev.Delta) < len(frames[n-1])-1 {
 			t.Errorf("frame %d has %d messages, fewer than the one before", n, len(ev.Delta))
 		}
-		frames = append(frames, ev.Delta)
-		asYielded = append(asYielded, fmt.Sprint(ev.Delta))
+		frame := append(ev.Delta, msg(fugue.RoleUser, fmt.Sprint(len(frames))))
+		frames = append(frames, frame)
+		asYielded = append(asYielded, fmt.Sprint(frame))
 	}
 	for i, f := range frames {
 		if got := fmt.Sprint(f); got != asYielded[i] {
@@ -573,20 +893,23 @@ func TestStream_FramesStayValidAndGrow(t *testing.T) {
 	}
 }
 
-// The handoff message is for the API alone, and a refusal ends the pipeline.
-func TestSequential_HandoffStaysPrivateAndRefusalStops(t *testing.T) {
+// The handoff message is for the API alone, and a reply that is no answer ends
+// the pipeline.
+func TestSequential_HandoffStaysPrivateAndBadReplyStops(t *testing.T) {
 	text := `{"type":"text","text":"ok"}`
 	ft := &fakeTransport{responses: []*http.Response{jsonTurn("end_turn", text), jsonTurn("end_turn", text)}}
 	stage := newAgentWithTransport("m", ft)
 	out, err := fugue.Sequential(stage, stage).Invoke(context.Background(), hi)
-	if err != nil || len(out) != 3 || strings.Contains(fmt.Sprint(out), defaultHandoff) {
-		t.Errorf("transcript = %v, err = %v; want the question and two replies", out, err)
+	if err != nil || len(out) < 2 || strings.Contains(fmt.Sprint(out), defaultHandoff) {
+		t.Errorf("transcript = %v, err = %v; want two replies and no handoff", out, err)
 	}
 
-	ft = &fakeTransport{responses: []*http.Response{jsonTurn("refusal", ""), jsonTurn("end_turn", text)}}
-	stage = newAgentWithTransport("m", ft)
-	if _, err := fugue.Sequential(stage, stage).Invoke(context.Background(), hi); !errors.Is(err, ErrRefusal) || len(ft.requests) != 1 {
-		t.Errorf("err = %v after %d requests, want ErrRefusal after 1", err, len(ft.requests))
+	for reason, want := range map[string]error{"refusal": ErrRefusal, "max_tokens": ErrIncomplete} {
+		ft = &fakeTransport{responses: []*http.Response{jsonTurn(reason, text), jsonTurn("end_turn", text)}}
+		stage = newAgentWithTransport("m", ft)
+		if _, err := fugue.Sequential(stage, stage).Invoke(context.Background(), hi); !errors.Is(err, want) || len(ft.requests) != 1 {
+			t.Errorf("err = %v after %d requests, want %v after 1", err, len(ft.requests), want)
+		}
 	}
 }
 
@@ -801,6 +1124,27 @@ func TestWithOnResponse_ReportsUsageOfEveryTurn(t *testing.T) {
 	check("Stream")
 }
 
+// The context is how a hook knows whose tokens it counts.
+func TestWithOnResponse_GetsTheCallersContext(t *testing.T) {
+	type key struct{}
+	ctx := context.WithValue(context.Background(), key{}, "caller")
+	const text = `{"type":"text","text":"ok"}`
+	ft := &fakeTransport{responses: []*http.Response{jsonTurn("end_turn", text), sseTurn(sseBlock("0", text), sseEnd("end_turn"))}}
+	var got []any
+	a := newAgentWithTransport("m", ft, WithOnResponse(func(ctx context.Context, _ *sdk.Message) { got = append(got, ctx.Value(key{})) }))
+	if _, err := a.Invoke(ctx, hi); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range a.Stream(ctx, hi) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fmt.Sprint(got) != "[caller caller]" {
+		t.Errorf("the hook's contexts hold %v, want the caller's in Invoke and Stream", got)
+	}
+}
+
 // Without registered tools, tool calls belong to the caller.
 func TestInvoke_LeavesUnregisteredToolCallsToCaller(t *testing.T) {
 	ft := &fakeTransport{responses: []*http.Response{jsonTurn("tool_use", `{"type":"tool_use","id":"u","name":"f","input":{}}`)}}
@@ -810,6 +1154,34 @@ func TestInvoke_LeavesUnregisteredToolCallsToCaller(t *testing.T) {
 	}
 	if len(out) != 1 || len(out[0].ToolCalls) != 1 {
 		t.Errorf("out = %+v, want the tool call returned", out)
+	}
+}
+
+// The API answers a request without these settings too, so only this notices
+// if one is lost.
+func TestRequest_HoldsTheSettings(t *testing.T) {
+	const want = `{"max_tokens":321,"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"}],"model":"model-x","system":[{"text":"be brief","type":"text"}],"temperature":0.25}`
+	for name, tc := range map[string]struct {
+		in   []fugue.Message
+		opts []Option
+	}{
+		"system prompt option":   {hi, []Option{WithSystemPrompt("be brief")}},
+		"leading system message": {slices.Concat([]fugue.Message{msg(fugue.RoleSystem, "be brief")}, hi), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ft := &fakeTransport{responses: []*http.Response{jsonTurn("end_turn", `{"type":"text","text":"ok"}`)}}
+			opts := append(tc.opts, WithMaxTokens(321), WithTemperature(0.25))
+			if _, err := newAgentWithTransport("model-x", ft, opts...).Invoke(context.Background(), tc.in); err != nil {
+				t.Fatal(err)
+			}
+			var sent any
+			if err := json.Unmarshal(ft.requestBodies[0], &sent); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := json.Marshal(sent); string(got) != want { // with the keys in order
+				t.Errorf("sent %s\nwant %s", got, want)
+			}
+		})
 	}
 }
 

@@ -6,6 +6,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -14,7 +15,9 @@ import (
 
 // WithTools registers tools the model can call. Tools are dispatched
 // internally by the agent until the model stops requesting them or the step
-// budget (WithMaxSteps) is hit.
+// budget (WithMaxSteps) is hit. Those of one turn run at the same time. Once ctx
+// is done no further tool is started; a call that was not run gets an is_error
+// result that says so, and the agent returns the context's error with the results.
 //
 // Tool names must be unique within the agent; duplicates panic at
 // construction.
@@ -80,15 +83,17 @@ func toolErrorResult(id, msg string) fugue.Message {
 
 // runTools dispatches each ToolCall in calls. Tools run concurrently;
 // results are returned in call order so the resulting tool_result blocks
-// match the tool_use ordering Anthropic requires.
+// match the tool_use ordering Anthropic requires. Once ctx is done no further
+// tool is started.
 //
-// Returns ctx.Err() if the context was canceled, or a transport-error wrap
-// if a tool's transport return was non-nil. Otherwise returns the per-call
-// result slice and nil error. Model-visible errors (fn errors, panics,
-// unknown tools) are folded into is_error results.
+// There is a result for every call, also when it returns an error, which joins
+// the transport errors of all tools and ctx.Err(). Model-visible errors (fn
+// errors, panics, unknown tools) are folded into is_error results. For a
+// transport error the result says no more than that there was one: its text is
+// for the developer, not the model.
 func (a *agent) runTools(ctx context.Context, calls []fugue.ToolCall) ([]fugue.Message, error) {
 	results := make([]fugue.Message, len(calls))
-	transportErrs := make([]error, len(calls))
+	errs := make([]error, len(calls)+1) // the last one is for ctx
 	var wg sync.WaitGroup
 	for i, call := range calls {
 		tool, ok := a.cfg.toolByName[call.Name]
@@ -99,22 +104,20 @@ func (a *agent) runTools(ctx context.Context, calls []fugue.ToolCall) ([]fugue.M
 		wg.Add(1)
 		go func(i int, call fugue.ToolCall, tool fugue.ToolDef) {
 			defer wg.Done()
+			if err := ctx.Err(); err != nil {
+				results[i] = toolErrorResult(call.ID, "not run: "+err.Error())
+				return
+			}
 			out, isErr, transportErr := tool.Invoke(ctx, call.Arguments)
 			if transportErr != nil {
-				transportErrs[i] = transportErr
+				errs[i] = fmt.Errorf("anthropic: tool transport error: %w", transportErr)
+				results[i] = toolErrorResult(call.ID, "no result: the tool had an internal error")
 				return
 			}
 			results[i] = toolResult(call.ID, out, isErr)
 		}(i, call, tool)
 	}
 	wg.Wait()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	for _, e := range transportErrs {
-		if e != nil {
-			return nil, fmt.Errorf("anthropic: tool transport error: %w", e)
-		}
-	}
-	return results, nil
+	errs[len(calls)] = ctx.Err()
+	return results, errors.Join(errs...)
 }

@@ -10,13 +10,13 @@ import (
 // Both methods carry the same semantics; Stream emits incremental frames where
 // natural and a single terminal frame otherwise. Components that have nothing
 // useful to stream may implement Stream by lifting the result of Invoke into a
-// single-frame iterator.
+// single frame, as [AgentFunc] does.
 //
 // Stream contract: implementations MUST emit at least one frame, and the
-// final emitted frame MUST have Done=true (for the success case). Combinators
-// rely on the terminal Done frame to know when to commit downstream state.
+// final emitted frame MUST have Done=true (for the success case).
 // On error, implementations yield (Event[O]{}, err) and stop — no further
-// frames; the consumer MUST ignore Delta when err is non-nil.
+// frames; the consumer MUST ignore Delta when err is non-nil. What was produced
+// before the failure is in the last frame before the error.
 type Runnable[I, O any] interface {
 	Invoke(ctx context.Context, in I) (O, error)
 	Stream(ctx context.Context, in I) iter.Seq2[Event[O], error]
@@ -46,9 +46,14 @@ type Event[O any] struct {
 // Use the generic [Runnable] form for typed conversion components at the
 // edges of a flow.
 //
-// An Agent of your own should return only the messages it produced, not the
-// input it was given: Sequential appends each stage's output to the
-// transcript, so an echoed input would appear twice. (Combinators account for
-// a nested Sequential themselves, but cannot see one inside your own type.) It
-// must not modify the input messages, which other agents may be reading.
+// Every Agent, a combinator or one of your own, follows the same rules:
+//
+//   - It returns only the messages it produced, never the input it was given.
+//     Sequential appends each stage's output to the transcript, so an echoed
+//     input would appear twice. To continue a conversation, append the output to
+//     the input.
+//   - If it fails partway, Invoke returns the messages it produced before that
+//     along with the error, and Stream has them in the last frame before the
+//     error. They may have cost money, or record something a tool has done.
+//   - It does not modify the input messages, which other agents may be reading.
 type Agent = Runnable[[]Message, []Message]

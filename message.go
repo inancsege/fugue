@@ -1,6 +1,7 @@
 package fugue
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -131,7 +132,18 @@ func (ps Parts) MarshalJSON() ([]byte, error) {
 			return nil, fmt.Errorf("fugue: cannot encode message content of type %T", p)
 		}
 	}
-	return json.Marshal(out)
+	return marshalPlain(out)
+}
+
+// marshalPlain is json.Marshal without its escaping for HTML, which writes < as
+// \u003c. A model reads a tool's result as text, and would see just that in a
+// piece of code.
+func marshalPlain(v any) ([]byte, error) {
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(v)
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), err
 }
 
 // UnmarshalJSON implements [json.Unmarshaler].

@@ -201,7 +201,8 @@ func imageBlock(img fugue.Image) (sdk.ContentBlockParamUnion, error) {
 // fromAPIResponse translates an Anthropic Messages API response into a single
 // assistant fugue.Message. Text blocks become Text parts, thinking blocks
 // become Reasoning parts, tool_use blocks become ToolCalls. The stop_reason
-// is exposed via Message.Name.
+// is exposed via Message.Name. No slice in it has spare capacity, so whoever
+// appends to one gets a copy.
 func fromAPIResponse(resp *sdk.Message) (fugue.Message, error) {
 	out := fugue.Message{Role: fugue.RoleAssistant}
 	for _, block := range resp.Content {
@@ -214,7 +215,7 @@ func fromAPIResponse(resp *sdk.Message) (fugue.Message, error) {
 			out.ToolCalls = append(out.ToolCalls, fugue.ToolCall{
 				ID:        block.ID,
 				Name:      block.Name,
-				Arguments: block.Input,
+				Arguments: slices.Clip(block.Input),
 			})
 		case "redacted_thinking":
 			// Drop silently — caller cannot meaningfully use redacted content.
@@ -223,6 +224,7 @@ func fromAPIResponse(resp *sdk.Message) (fugue.Message, error) {
 			return fugue.Message{}, fmt.Errorf("anthropic: unsupported response block type %q", block.Type)
 		}
 	}
+	out.Content, out.ToolCalls = slices.Clip(out.Content), slices.Clip(out.ToolCalls)
 	out.Name = string(resp.StopReason)
 	return out, nil
 }

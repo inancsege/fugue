@@ -7,14 +7,21 @@ versions may contain breaking changes; they are listed first.
 
 ### Changed behaviour
 
-- `Sequential` nested in another combinator no longer repeats its input.
-  `Sequential(x, Sequential(a, b))` used to return the input and `x` twice, and
-  `Parallel` returned the input once for each `Sequential` in it.
-- `Sequential.Stream` frames hold the whole transcript so far, so the terminal
+- `Sequential` returns only what its stages produced, like every other agent. It
+  used to return the input too, so append its output to your history instead of
+  replacing the history with it. Nested in another combinator, it used to repeat
+  messages: `Sequential(x, Sequential(a, b))` returned the input and `x` twice.
+- `Sequential.Stream` frames hold what all stages produced so far, so the terminal
   frame equals what `Invoke` returns. They used to hold only the current
   stage's output, and a stage after a nested `Sequential` missed part of it.
-- `Sequential(a)` with one agent works like any other `Sequential`: it returns the
-  input too, and errors arrive wrapped in `*StageError`. It used to be `a` itself.
+- `Sequential(a)` and `Parallel(a)` with one agent wrap its errors in `*StageError`,
+  as they do with more agents. They used to be `a` itself.
+- Once the context is done, `Sequential`, `Parallel` and `Router` start no further
+  agent and return the context's error, the first two in a `*StageError`. They
+  used to run the remaining ones.
+- `Sequential` and `Parallel` return the messages produced before a failure along
+  with the error, and stream them before it, as does `AgentFunc` with what its
+  function returns along with an error. They used to drop them.
 - anthropic: a conversation that ends with an assistant message is sent with a
   short user message after it, because current models reject it otherwise. If
   you end a conversation that way to prefill the reply, which older models
@@ -23,17 +30,28 @@ versions may contain breaking changes; they are listed first.
   empty content.
 - anthropic: a stream that ends before the reply is complete is now an error
   wrapping `io.ErrUnexpectedEOF`. It used to pass for a finished reply.
-- anthropic: a reply that was cut off with a tool call in it is now an error,
-  and the tool is not run, since its arguments may be truncated. `Stream` frames
-  may show `{}` as the arguments of such a call.
+- anthropic: a reply that was cut off, by `WithMaxTokens` for example, is now an
+  error wrapping `ErrIncomplete`. `Invoke` returns the reply as far as it got
+  along with it, or without it if it has tool calls: their arguments may be
+  truncated, so none of them runs. `Stream` frames may show `{}` as the arguments
+  of such a call.
+- anthropic: when a tool turn is cancelled or fails, the results of the tools that
+  finished are returned with the error, and no further tool is started once the
+  context is done. The error joins the context's with those of all tools that had
+  an internal error, so compare it with `errors.Is`, not `==`.
+  `Stream` emits a frame after each tool turn with the results in it.
 - anthropic: the default `WithMaxTokens` is 16000, up from 1024, which models
   that think before answering could use up without answering. For some model
   IDs of Claude Opus 4 and 4.1, set at most 8192 or use `Stream`: the SDK refuses
   more in `Invoke`.
-- `Tool` answers a call that lacks a required top-level argument, or gives null
+- `Tool` answers a call that lacks a required argument at any depth, or gives null
   for one that has a type or an empty string that its enum does not list, with an
-  error the model can see. The function used to run with a zero value. An input
-  type with its own `UnmarshalJSON` is exempt.
+  error the model can see. The same goes for null in a list or map of values that
+  have a type. The function used to run with a zero value. What is inside a type
+  with its own `UnmarshalJSON` is left to that type.
+- `Tool` answers a call that gives an argument or a map key more than once with
+  such an error too, with the same exemption. The function used to run with the
+  last value, or with a mix of them.
 - `Tool` answers a call with a value that an enum in its schema does not list the
   same way, at any depth. The function used to run with it. An empty string
   passes this check, and a string type with its own `UnmarshalText` or
@@ -73,9 +91,12 @@ versions may contain breaking changes; they are listed first.
 - `Sequential`, `Parallel` and `Router` panic when built with a nil agent.
 - `Tool` panics on an input type no call could fill: two fields that
   `encoding/json` ignores for sharing a name, a string field with the `string`
-  tag option, a `json` name with characters such as quotes, or a struct that
-  decodes from a string because it embeds `time.Time` or `netip.Addr`. It also
-  panics on a `fugueEnum` tag on an embedded struct.
+  tag option, a `json` name with characters such as quotes, a struct that
+  decodes from a string because it embeds `time.Time` or `netip.Addr`, or one
+  with fields that stay empty because it embeds a type with an `UnmarshalJSON`
+  or `UnmarshalText`. (Go before 1.27 does fill them in some nested structs whose
+  type has no name. Those are refused as well, because Go 1.27 does not.)
+  It also panics on a `fugueEnum` tag on an embedded struct.
 
 ### Fixed
 
@@ -90,9 +111,16 @@ versions may contain breaking changes; they are listed first.
 - anthropic: requests the API rejects are no longer built from empty tool
   results, blank text, reasoning-only turns or tool calls without arguments.
 - anthropic: images in tool results are sent instead of being dropped.
+- Appending to the `Partial` of a `StageError` could change what the failed agent
+  had appended to its input.
+- anthropic: appending to the `Content`, `ToolCalls` or `Arguments` of a returned
+  message could change what another agent had appended there, or the input that a
+  tool runs with.
 - anthropic: `Stream` accepts tool calls whose events overlap.
 - anthropic: a finished reply is delivered even if the connection then breaks or
   stays open.
+- `Tool` results reach the model as written. `<`, `>` and `&` used to arrive as
+  `\u003c`, `\u003e` and `\u0026`.
 - `Tool` schemas match `encoding/json` for embedded structs, text-encoded types
   such as `netip.Addr`, types with a JSON format of their own such as
   `slog.Level`, `omitzero` and the `string` tag option.

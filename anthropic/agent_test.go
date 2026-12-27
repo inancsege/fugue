@@ -252,6 +252,34 @@ func TestFromAPIResponse_TextOnly(t *testing.T) {
 	}
 }
 
+// Agents in a Parallel share the messages they are given, and a frame's
+// arguments sit in a buffer that the SDK goes on filling. Whoever appends to a
+// part of a message must get a copy.
+func TestFromAPIResponse_AppendingCopies(t *testing.T) {
+	var resp sdk.Message
+	for range 3 { // append makes room for 4
+		resp.Content = append(resp.Content,
+			sdk.ContentBlockUnion{Type: "text", Text: "a"},
+			sdk.ContentBlockUnion{Type: "tool_use", ID: "u", Name: "act", Input: append(make(json.RawMessage, 0, 64), `{"n":1`...)})
+	}
+	m, err := fromAPIResponse(&resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, _ := append(m.Content, fugue.Text{Text: "one"}), append(m.Content, fugue.Text{Text: "two"})
+	if got := one[len(one)-1]; got != (fugue.Text{Text: "one"}) {
+		t.Errorf("Content: the first one to append now has %v", got)
+	}
+	calls, _ := append(m.ToolCalls, fugue.ToolCall{ID: "one"}), append(m.ToolCalls, fugue.ToolCall{ID: "two"})
+	if got := calls[len(calls)-1].ID; got != "one" {
+		t.Errorf("ToolCalls: the first one to append now has %v", got)
+	}
+	args, _ := append(m.ToolCalls[0].Arguments, "2}"...), append(resp.Content[1].Input, "3}"...)
+	if got := string(args); got != `{"n":12}` {
+		t.Errorf("Arguments: the one who appended to a frame now has %s", got)
+	}
+}
+
 // hasBase64ImageBlock returns true if m has an image block whose source is
 // base64 with the given media type and decoded bytes equal to wantBytes.
 func hasBase64ImageBlock(m sdk.MessageParam, mime string, wantBytes []byte) bool {
@@ -575,30 +603,60 @@ func streamingResponseTwoTextDeltas() *http.Response {
 	return sseResponse(events...)
 }
 
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 func TestStream_ContextCancelSurfacesError(t *testing.T) {
-	ft := &fakeTransport{responses: []*http.Response{streamingResponseTwoTextDeltas()}}
+	resp := streamingResponseTwoTextDeltas()
+	ft := &fakeTransport{responses: []*http.Response{resp}}
 	a := newAgentWithTransport("claude-sonnet-4-6", ft)
+
+	// Like a real connection, the body fails once its request is cancelled. The
+	// caller does that at the first frame, before anything else is read.
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, rest, _ := bytes.Cut(body, []byte("\n\n"))
+	unread := bytes.NewReader(rest)
+	resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(start), strings.NewReader("\n\n"), readerFunc(func(p []byte) (int, error) {
+		if err := ft.requests[0].Context().Err(); err != nil {
+			return 0, err
+		}
+		return unread.Read(p)
+	})))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var sawErr error
-	frameCount := 0
-	for ev, err := range a.Stream(ctx, []fugue.Message{msg(fugue.RoleUser, "hi")}) {
+	frames := 0
+	for _, err := range a.Stream(ctx, []fugue.Message{msg(fugue.RoleUser, "hi")}) {
 		if err != nil {
 			sawErr = err
 			break
 		}
-		_ = ev
-		frameCount++
-		if frameCount == 1 {
-			cancel()
-		}
+		frames++
+		cancel()
 	}
+	if !errors.Is(sawErr, context.Canceled) || frames != 1 {
+		t.Errorf("err = %v after %d frames, want context.Canceled after 1", sawErr, frames)
+	}
+}
 
-	// Lenient contract: timing through SDK + HTTP layer is non-deterministic.
-	// If an error surfaced, it must be context.Canceled (not some other error).
-	if sawErr != nil && !errors.Is(sawErr, context.Canceled) {
-		t.Errorf("error surfaced but not Canceled: %v", sawErr)
+func TestInvoke_ContextCancelSurfacesError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := sdk.NewClient(option.WithAPIKey("k"), option.WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cancel() // while the request is under way
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			return textResponse("too late"), nil
+		}),
+	}))
+	if out, err := New("m", WithClient(&client)).Invoke(ctx, hi); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, err = %v; want context.Canceled", out, err)
 	}
 }
 

@@ -23,8 +23,10 @@ var ErrNoRoute = errors.New("no route")
 
 // StageError reports which stage of a combinator failed.
 //
-// Returned by Sequential and Parallel when an underlying agent fails. Use
-// errors.As to recover the index and Partial.
+// Returned by Sequential and Parallel when an underlying agent fails, or is not
+// started because the context is done. Use errors.As to recover the index and
+// Partial. The failing agent's own output is not in here. It is returned along
+// with the error, after that of the agents before it.
 type StageError struct {
 	Index   int       // 0-based position in the combinator
 	Err     error     // the underlying error

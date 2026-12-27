@@ -139,24 +139,23 @@ func TestRunTools_FnErrorFedBackAsError(t *testing.T) {
 }
 
 func TestRunTools_CtxCancelReturnsErr(t *testing.T) {
+	started := make(chan struct{})
 	hung := fugue.RawTool("hung", "hangs", json.RawMessage(`{"type":"object"}`),
 		func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+			close(started)
 			<-ctx.Done()
 			return nil, ctx.Err()
 		})
 	a := makeAgent(hung)
 	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	wg.Add(1)
+	defer cancel()
 	go func() {
-		defer wg.Done()
-		time.Sleep(10 * time.Millisecond)
+		<-started
 		cancel()
 	}()
 	_, err := a.runTools(ctx, []fugue.ToolCall{
 		{ID: "1", Name: "hung", Arguments: json.RawMessage(`{}`)},
 	})
-	wg.Wait()
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}

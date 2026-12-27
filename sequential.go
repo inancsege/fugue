@@ -10,16 +10,18 @@ import (
 // Sequential runs agents in order, threading the conversation forward.
 //
 // Each agent receives the input messages plus everything every prior agent
-// emitted, concatenated in order. The returned Agent's output is the final
-// transcript: input + every agent's output, in order.
+// emitted, concatenated in order. The returned Agent's output is every agent's
+// output, in order. Like that of any [Agent], it does not include the input:
+// append it to the input to get the whole transcript.
 //
-// Inside another combinator a Sequential contributes only the messages its
-// stages produced, so nesting never repeats the input:
-// Sequential(x, Sequential(a, b)) yields the same transcript as
-// Sequential(x, a, b).
+// Every Stream frame holds the output as of that frame, and the terminal frame
+// equals what Invoke returns.
 //
-// Every Stream frame holds the transcript as of that frame, and the terminal
-// frame equals what Invoke returns.
+// When an agent fails, the error is wrapped in a *StageError with the agent's
+// index. It comes with everything produced until then, by the failing agent too:
+// Invoke returns that along with the error, and Stream has it in the last frame
+// before the error. Once ctx is done no further agent is started, and the error
+// is a *StageError with the index of the first one that was not.
 //
 // Sequential panics if given no agents or a nil agent — both are programming
 // bugs.
@@ -27,87 +29,73 @@ func Sequential(agents ...Agent) Agent {
 	if len(agents) == 0 {
 		panic("fugue: Sequential() requires at least one agent")
 	}
-	return &sequential{agents: nestAll("Sequential", agents)}
+	return &sequential{agents: copyAgents("Sequential", agents)}
 }
 
 type sequential struct {
 	agents []Agent
-	nested bool // leave the input out of the output
 }
 
-// nestAll returns the nested form of each agent, panicking on a nil one.
-func nestAll(combinator string, agents []Agent) []Agent {
-	out := make([]Agent, len(agents))
+// copyAgents copies agents, so that later changes to the list have no effect. It
+// panics on a nil one.
+func copyAgents(combinator string, agents []Agent) []Agent {
 	for i, a := range agents {
 		if a == nil {
 			panic(fmt.Sprintf("fugue: %s() agent %d is nil", combinator, i))
 		}
-		out[i] = nest(a)
 	}
-	return out
+	return slices.Clone(agents)
 }
 
-// nest returns a as a surrounding combinator must run it: producing only new
-// messages. Sequential is the one combinator that echoes its input, so it is
-// the one that changes, whether used directly or behind a Router. (Parallel
-// nests its own children when it is built.)
-func nest(a Agent) Agent {
-	switch a := a.(type) {
-	case *sequential:
-		return &sequential{agents: a.agents, nested: true}
-	case *router:
-		routes := make(map[string]Agent, len(a.routes))
-		for key, agent := range a.routes {
-			routes[key] = nest(agent)
-		}
-		return &router{decide: a.decide, routes: routes}
-	}
-	return a
-}
-
-// output is the part of transcript this Sequential reports to its caller.
-func (s *sequential) output(in, transcript []Message) []Message {
-	if s.nested {
-		return transcript[len(in):]
-	}
-	return transcript
+// extend returns a new transcript with out at its end. It has no spare capacity,
+// so whoever appends to it, or to a part of it, gets a copy: the agent that is
+// given it, or the consumer of a frame.
+func extend(transcript, out []Message) []Message {
+	return slices.Clip(append(slices.Clone(transcript), out...))
 }
 
 func (s *sequential) Invoke(ctx context.Context, in []Message) ([]Message, error) {
-	transcript := slices.Clone(in)
+	transcript := extend(in, nil)
 	for i, a := range s.agents {
-		out, err := a.Invoke(ctx, transcript)
-		if err != nil {
-			return nil, &StageError{Index: i, Err: err, Partial: transcript}
+		if err := ctx.Err(); err != nil {
+			return transcript[len(in):], &StageError{Index: i, Err: err, Partial: transcript}
 		}
-		// Clip before append so a misbehaving agent that resliced its input
-		// past len cannot observe writes from subsequent stages through the
-		// shared backing array.
-		transcript = append(slices.Clip(transcript), out...)
+		given := transcript
+		out, err := a.Invoke(ctx, given)
+		transcript = extend(given, out)
+		if err != nil {
+			return transcript[len(in):], &StageError{Index: i, Err: err, Partial: given}
+		}
 	}
-	return s.output(in, transcript), nil
+	return transcript[len(in):], nil
 }
 
 func (s *sequential) Stream(ctx context.Context, in []Message) iter.Seq2[Event[[]Message], error] {
 	return func(yield func(Event[[]Message], error) bool) {
-		transcript := slices.Clone(in)
+		transcript := extend(in, nil)
 		last := len(s.agents) - 1
 
 		for i, a := range s.agents {
+			fail := func(err error) {
+				yield(Event[[]Message]{}, &StageError{Index: i, Err: err, Partial: transcript})
+			}
+			if err := ctx.Err(); err != nil {
+				fail(err)
+				return
+			}
 			sofar := transcript // transcript including this stage's latest frame
 			sawDone := false
 
 			for ev, err := range a.Stream(ctx, transcript) {
 				if err != nil {
-					yield(Event[[]Message]{}, &StageError{Index: i, Err: err, Partial: transcript})
+					fail(err)
 					return
 				}
 				sawDone = sawDone || ev.Done
 				// Event.Delta is cumulative for []Message Runnables — see runnable.go
 				// godoc. Each frame's Delta holds the stage's complete output so far.
-				sofar = append(slices.Clip(transcript), ev.Delta...)
-				frame := Event[[]Message]{Delta: s.output(in, sofar), Done: ev.Done && i == last}
-				if !yield(frame, nil) {
+				sofar = extend(transcript, ev.Delta)
+				if !yield(Event[[]Message]{Delta: sofar[len(in):], Done: ev.Done && i == last}, nil) {
 					return
 				}
 			}
@@ -116,7 +104,7 @@ func (s *sequential) Stream(ctx context.Context, in []Message) iter.Seq2[Event[[
 			// by emitting no terminal Done frame would otherwise leave the
 			// consumer waiting, so synthesise the Done they're promised.
 			if i == last && !sawDone {
-				yield(Event[[]Message]{Delta: s.output(in, transcript), Done: true}, nil)
+				yield(Event[[]Message]{Delta: transcript[len(in):], Done: true}, nil)
 			}
 		}
 	}
