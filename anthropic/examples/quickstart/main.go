@@ -37,7 +37,6 @@ func main() {
 	// system at the top level.
 	claude := anthropic.New("claude-sonnet-4-6",
 		anthropic.WithSystemPrompt("You are a Go expert. Answer in one sentence."),
-		anthropic.WithMaxTokens(200),
 	)
 
 	// Compose. logging runs first, then claude. The returned Agent is itself
@@ -54,8 +53,8 @@ func main() {
 		log.Fatalf("pipeline: %v", err)
 	}
 
-	// Sequential returns the full transcript: input + every stage's output.
-	// The assistant reply is the final message.
+	// Sequential returns what its stages produced. The assistant reply is the
+	// final message.
 	last := out[len(out)-1]
 	for _, p := range last.Content {
 		if t, ok := p.(fugue.Text); ok {

@@ -3,8 +3,10 @@ package fugue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -84,7 +86,7 @@ func TestSequential_PanicsOnZeroAgents(t *testing.T) {
 	Sequential()
 }
 
-func TestSequential_SingleAgentReturnsInputAndOutput(t *testing.T) {
+func TestSequential_SingleAgentReturnsOnlyItsOutput(t *testing.T) {
 	a := &fakeAgent{
 		invokeOut: []Message{msg(RoleAssistant, "final")},
 		streamFrames: []Event[[]Message]{
@@ -93,7 +95,7 @@ func TestSequential_SingleAgentReturnsInputAndOutput(t *testing.T) {
 		},
 	}
 	in := []Message{msg(RoleUser, "q1"), msg(RoleAssistant, "a1"), msg(RoleUser, "q2")}
-	want := append(in[:len(in):len(in)], msg(RoleAssistant, "final"))
+	want := []Message{msg(RoleAssistant, "final")}
 
 	out, err := Sequential(a).Invoke(context.Background(), in)
 	if err != nil {
@@ -111,7 +113,7 @@ func TestSequential_SingleAgentReturnsInputAndOutput(t *testing.T) {
 		frames = append(frames, ev)
 	}
 	wantFrames := []Event[[]Message]{
-		{Delta: append(in[:len(in):len(in)], msg(RoleAssistant, "partial"))},
+		{Delta: []Message{msg(RoleAssistant, "partial")}},
 		{Delta: want, Done: true},
 	}
 	if !reflect.DeepEqual(frames, wantFrames) {
@@ -154,13 +156,12 @@ func TestSequential_InvokeThreadsTranscript(t *testing.T) {
 	}
 
 	want := []Message{
-		msg(RoleUser, "hello"),
 		msg(RoleAssistant, "from-a"),
 		msg(RoleAssistant, "from-b"),
 		msg(RoleAssistant, "from-c"),
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("transcript mismatch\n got: %v\nwant: %v", got, want)
+		t.Errorf("output mismatch\n got: %v\nwant: %v", got, want)
 	}
 
 	wantA := []Message{msg(RoleUser, "hello")}
@@ -177,17 +178,53 @@ func TestSequential_InvokeThreadsTranscript(t *testing.T) {
 	}
 }
 
-func TestSequential_InvokeDoesNotMutateInput(t *testing.T) {
-	a := &fakeAgent{invokeOut: []Message{msg(RoleAssistant, "out")}}
+// An agent is told not to change its input. If one does, the caller's own
+// history must stay as it was.
+func TestSequential_AgentsCannotChangeTheCallersInput(t *testing.T) {
+	changes := AgentFunc(func(_ context.Context, in []Message) ([]Message, error) {
+		in[0] = msg(RoleUser, "changed")
+		return nil, nil
+	})
 	in := []Message{msg(RoleUser, "hi")}
-	inCopy := append([]Message(nil), in...)
-
-	if _, err := Sequential(a, a).Invoke(context.Background(), in); err != nil {
-		t.Fatalf("Invoke error: %v", err)
+	for method, got := range run(context.Background(), Sequential(changes, changes), in) {
+		if got.err != nil || texts(in) != "hi" {
+			t.Errorf("%s left the caller with %q, %v; want %q", method, texts(in), got.err, "hi")
+		}
 	}
+}
 
-	if !reflect.DeepEqual(in, inCopy) {
-		t.Errorf("input was mutated\n got: %v\nwant: %v", in, inCopy)
+// The failed agent may still hold what it was given, and the caller has the
+// input. A retry that appends to Partial must reach neither.
+func TestStageError_PartialIsTheCallersAlone(t *testing.T) {
+	for n := range 40 {
+		in := slices.Grow(slices.Repeat([]Message{msg(RoleUser, "in")}, n), 8)
+		var kept []Message
+		fails := AgentFunc(func(_ context.Context, in []Message) ([]Message, error) {
+			kept = append(in, msg(RoleAssistant, "kept"))
+			return nil, errors.New("boom")
+		})
+		idle := AgentFunc(func(context.Context, []Message) ([]Message, error) { return nil, nil })
+		for name, a := range map[string]Agent{"Sequential": Sequential(fails), "Parallel": Parallel(fails, idle)} {
+			_, invokeErr := a.Invoke(context.Background(), in)
+			errs := []error{invokeErr}
+			keptBy := [][]Message{kept}
+			for _, err := range a.Stream(context.Background(), in) {
+				errs, keptBy = append(errs, err), append(keptBy, kept)
+			}
+			for i, err := range errs {
+				var se *StageError
+				if !errors.As(err, &se) {
+					t.Fatalf("%s: err = %v, want a *StageError", name, err)
+				}
+				_ = append(se.Partial, msg(RoleUser, "retry"))
+				if got := texts(keptBy[i][n:]); got != "kept" {
+					t.Errorf("%s of %d messages: the agent now has %q", name, n, got)
+				}
+			}
+			if got := in[:n+1][n]; got.Content != nil {
+				t.Errorf("%s of %d messages: the caller's slice now has %v", name, n, got)
+			}
+		}
 	}
 }
 
@@ -199,8 +236,8 @@ func TestSequential_InvokeWrapsStageError(t *testing.T) {
 
 	in := []Message{msg(RoleUser, "hi")}
 	got, err := Sequential(a, b, c).Invoke(context.Background(), in)
-	if got != nil {
-		t.Errorf("on error, returned transcript should be nil, got %v", got)
+	if want := []Message{msg(RoleAssistant, "from-a")}; !reflect.DeepEqual(got, want) {
+		t.Errorf("on error, output = %v, want what a produced: %v", got, want)
 	}
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -420,6 +457,35 @@ func TestSequential_StreamSynthesisesTerminalDoneOnEmptyLastStage(t *testing.T) 
 	}
 }
 
+// Only the end of the last stage is the end of the pipeline.
+func TestSequential_StreamHasOneDoneFrame(t *testing.T) {
+	neverDone := &fakeAgent{streamFrames: []Event[[]Message]{{Delta: []Message{msg(RoleAssistant, "x")}}}}
+	for name, tc := range map[string]struct {
+		agent Agent
+		want  []string // the frames, with "!" for Done
+	}{
+		"both have one":             {Sequential(say("a"), say("b")), []string{"a", "a b!"}},
+		"first stage has none":      {Sequential(neverDone, say("a")), []string{"x", "x a!"}},
+		"first stage has no frames": {Sequential(&streamlessAgent{}, say("a")), []string{"a!"}},
+		"neither has one":           {Sequential(neverDone, neverDone), []string{"x", "x x", "x x!"}},
+	} {
+		var got []string
+		for ev, err := range tc.agent.Stream(context.Background(), []Message{msg(RoleUser, "in")}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame := texts(ev.Delta)
+			if ev.Done {
+				frame += "!"
+			}
+			got = append(got, frame)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: frames = %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
 func TestSequential_StreamStopsOnConsumerCancel(t *testing.T) {
 	a := &fakeAgent{
 		streamFrames: []Event[[]Message]{
@@ -453,7 +519,7 @@ func TestSequential_StreamStopsOnConsumerCancel(t *testing.T) {
 	}
 }
 
-func TestSequential_StreamFramesGrowTheTranscript(t *testing.T) {
+func TestSequential_StreamFramesGrow(t *testing.T) {
 	a := &fakeAgent{streamFrames: []Event[[]Message]{
 		{Delta: []Message{msg(RoleAssistant, "a1")}},
 		{Delta: []Message{msg(RoleAssistant, "a2")}, Done: true},
@@ -469,7 +535,135 @@ func TestSequential_StreamFramesGrowTheTranscript(t *testing.T) {
 		}
 		got = append(got, texts(ev.Delta))
 	}
-	if want := []string{"in a1", "in a2", "in a2 b"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"a1", "a2", "a2 b"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("frames = %q, want %q", got, want)
+	}
+}
+
+// halfway is an agent that fails after it has produced a message.
+func halfway(err error) Agent {
+	return AgentFunc(func(context.Context, []Message) ([]Message, error) {
+		return []Message{msg(RoleAssistant, "half")}, err
+	})
+}
+
+// What an agent finished may have cost money or changed something, so a failure
+// must not take it away.
+func TestSequential_FinishedWorkSurvivesAFailure(t *testing.T) {
+	boom := errors.New("boom")
+	in := []Message{msg(RoleUser, "in")}
+	for _, tc := range []struct {
+		name                 string
+		agent                Agent
+		want, partial, inner string
+	}{
+		{"Seq(a,fails)", Sequential(say("a"), halfway(boom), say("never")), "a half", "in a", ""},
+		{"Seq(x,Seq(a,fails))", Sequential(say("x"), Sequential(say("a"), halfway(boom))), "x a half", "in x", "in x a"},
+	} {
+		for method, got := range run(context.Background(), tc.agent, in) {
+			if texts(got.out) != tc.want || got.done {
+				t.Errorf("%s %s: output %q, done %v; want %q, false", tc.name, method, texts(got.out), got.done, tc.want)
+			}
+			var se *StageError
+			if !errors.As(got.err, &se) || !errors.Is(se, boom) || se.Index != 1 || texts(se.Partial) != tc.partial {
+				t.Fatalf("%s %s: err = %+v; want boom in stage 1, which was given %q", tc.name, method, got.err, tc.partial)
+			}
+			var inner *StageError
+			if errors.As(se.Err, &inner) != (tc.inner != "") || inner != nil && texts(inner.Partial) != tc.inner {
+				t.Errorf("%s %s: inner error = %+v, want one that was given %q", tc.name, method, inner, tc.inner)
+			}
+		}
+	}
+}
+
+// A stage may send an email, or cost money. After a deadline nobody waits for it.
+func TestSequential_StartsNoStageOnceCancelled(t *testing.T) {
+	in := []Message{msg(RoleUser, "in")}
+	for _, tc := range []struct {
+		name          string
+		cancelIn      int // the stage that cancels, or -1 for before all of them
+		want, partial string
+		ran           int
+	}{
+		{"before the first", -1, "", "in", 0},
+		{"during the first", 0, "s", "in s", 1},
+		{"during the last", 2, "s s s", "", 3}, // all the work is done: a success
+	} {
+		for _, method := range []string{"Invoke", "Stream"} {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancelIn < 0 {
+				cancel()
+			}
+			ran := 0
+			stage := AgentFunc(func(context.Context, []Message) ([]Message, error) {
+				if ran == tc.cancelIn {
+					cancel()
+				}
+				ran++
+				return []Message{msg(RoleAssistant, "s")}, nil
+			})
+			got := runOne(ctx, method, Sequential(stage, stage, stage), in)
+			if ran != tc.ran || texts(got.out) != tc.want {
+				t.Errorf("%s, %s: ran %d stages with output %q; want %d, %q", tc.name, method, ran, texts(got.out), tc.ran, tc.want)
+			}
+			if tc.partial == "" {
+				if got.err != nil || !got.done {
+					t.Errorf("%s, %s: err = %v, done %v; want a success", tc.name, method, got.err, got.done)
+				}
+				continue
+			}
+			var se *StageError
+			if !errors.As(got.err, &se) || se.Err != context.Canceled || se.Index != tc.ran || texts(se.Partial) != tc.partial {
+				t.Errorf("%s, %s: err = %+v; want context.Canceled for stage %d, given %q", tc.name, method, got.err, tc.ran, tc.partial)
+			}
+		}
+	}
+}
+
+// An agent may append to its input and keep the result, as its own history for
+// one, and a consumer to a frame. Neither may write into what the other has.
+func TestSequential_WhatSomeoneKeptIsNotOverwritten(t *testing.T) {
+	for _, method := range []string{"Invoke", "Stream"} {
+		var kept [][]Message
+		keep := func(ms []Message) { kept = append(kept, append(ms, msg(RoleUser, fmt.Sprint(len(kept))))) }
+		keeper := AgentFunc(func(_ context.Context, in []Message) ([]Message, error) {
+			keep(in)
+			return []Message{msg(RoleAssistant, "out")}, nil
+		})
+		// Many, because Go leaves room at the end of a slice at some lengths only.
+		// After the last one, Stream repeats the messages in a frame with Done.
+		pipeline := Sequential(append(slices.Repeat([]Agent{keeper}, 20), &streamlessAgent{})...)
+		in := []Message{msg(RoleUser, "1"), msg(RoleAssistant, "2"), msg(RoleUser, "3")}
+		if method == "Invoke" {
+			out, err := pipeline.Invoke(context.Background(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keep(out)
+		} else {
+			for ev, err := range pipeline.Stream(context.Background(), in) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				keep(ev.Delta)
+			}
+		}
+		for i, ms := range kept {
+			if last := texts(ms[len(ms)-1:]); last != fmt.Sprint(i) {
+				t.Errorf("%s: the end of what was kept as number %d is now %q", method, i, last)
+			}
+		}
+	}
+}
+
+func TestSequential_IgnoresLaterChangesToTheAgents(t *testing.T) {
+	agents := []Agent{say("a"), say("b")}
+	pipeline, fan := Sequential(agents...), Parallel(agents...)
+	agents[0] = say("changed")
+	for name, a := range map[string]Agent{"Sequential": pipeline, "Parallel": fan} {
+		if out, err := a.Invoke(context.Background(), nil); err != nil || texts(out) != "a b" {
+			t.Errorf("%s = %q, %v; want %q", name, texts(out), err, "a b")
+		}
 	}
 }

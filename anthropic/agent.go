@@ -24,6 +24,13 @@ import (
 // that a pipeline stops instead of handing nothing to its next stage.
 var ErrRefusal = errors.New("anthropic: the model refused the request")
 
+// ErrIncomplete is wrapped by the error an agent returns when the model was cut
+// off before it finished its reply, usually by WithMaxTokens (stop reason
+// "max_tokens"). The messages returned with the error, or the last frame before
+// it, end with the reply as far as it got, in case that is of use. Invoke leaves
+// out a reply with tool calls, because their arguments may be cut off too.
+var ErrIncomplete = errors.New("anthropic: the reply is incomplete")
+
 const (
 	defaultMaxTokens = 16000
 	defaultMaxSteps  = 8
@@ -41,8 +48,28 @@ const (
 // that.
 //
 // The agent is safe for concurrent use. The stop reason of each reply is in
-// its Message.Name: anything but "end_turn", "stop_sequence" or "tool_use"
-// means the reply is incomplete.
+// its Message.Name. Any but "end_turn", "stop_sequence" and "tool_use" means
+// that there is no answer to go on with, and comes with an error: ErrRefusal or
+// ErrIncomplete.
+//
+// Invoke returns every message produced on the way to the answer. If a later step
+// fails, those produced before it come with the error. They hold a result for
+// every tool call, so the conversation can go on from there.
+//
+// Stream is Invoke with a frame per server event, and one with the results once
+// all tools of a turn have run. Each frame's Delta holds every message produced
+// so far, across tool turns; only the last frame of the last turn has Done=true.
+// Nothing is emitted while tools run.
+//
+// If Stream fails, the last frame before the error holds what there is. If that
+// happened in the middle of a reply, the reply is its last message, as far as it
+// got, perhaps with tool calls that never ran. Leave it out of the conversation
+// if it has any, since neither encoding/json nor the API takes cut-off Arguments,
+// or if the error is ErrRefusal.
+//
+// If you run tools yourself, wait for the frame with Done=true. Until then the
+// Arguments of a ToolCall may be cut-off JSON, or {} in place of what the model
+// has yet to write or never finished.
 //
 // New("") panics — an empty model is a programming bug.
 func New(model string, opts ...Option) fugue.Agent {
@@ -112,7 +139,8 @@ func WithSystemPrompt(prompt string) Option {
 }
 
 // WithMaxTokens sets the maximum tokens to generate per model turn, thinking
-// included. Defaults to 16000. The SDK refuses values above about 21000 in
+// included. Defaults to 16000. A reply that needs more is cut off, which is an
+// error: see ErrIncomplete. The SDK refuses values above about 21000 in
 // Invoke (8192 for some model IDs of Claude Opus 4 and 4.1), because such a reply
 // could outlast an HTTP request; use Stream, or set a request timeout on a client
 // passed to WithClient.
@@ -158,11 +186,11 @@ func WithParams(adjust func(*sdk.MessageNewParams)) Option {
 	return func(c *config) { c.params = append(c.params, adjust) }
 }
 
-// WithOnResponse registers a function called with each complete API response,
-// refusals included, for recording token usage, response IDs and stop details.
-// A tool loop makes one call per turn. It must be safe for concurrent use if
-// the agent is, and must not modify the response. A stream abandoned by its
-// consumer is not reported.
+// WithOnResponse registers a function called with each API response that arrived
+// whole, refusals and replies that hit a limit included, for recording token
+// usage, response IDs and stop details. A tool loop makes one call per turn. It
+// must be safe for concurrent use if the agent is, and must not modify the
+// response. A stream abandoned by its consumer is not reported.
 func WithOnResponse(fn func(ctx context.Context, resp *sdk.Message)) Option {
 	return func(c *config) { c.onResponse = fn }
 }
@@ -172,9 +200,8 @@ type agent struct {
 	cfg   config
 }
 
-// Invoke runs the model, and any registered tools it calls, until it answers.
-// It returns every message produced on the way. When a later step fails, the
-// messages produced before it are returned along with the error.
+// Invoke runs the model, and any registered tools it calls, until it answers. New
+// describes what it returns.
 func (a *agent) Invoke(ctx context.Context, in []fugue.Message) ([]fugue.Message, error) {
 	params, err := a.buildParams(in)
 	if err != nil {
@@ -187,18 +214,20 @@ func (a *agent) Invoke(ctx context.Context, in []fugue.Message) ([]fugue.Message
 			return produced, err
 		}
 		turn, err := a.finishTurn(ctx, resp, false)
+		if turn.Role != 0 { // a cut-off reply comes along with its error
+			produced = append(produced, turn)
+		}
 		if err != nil {
 			return produced, err
 		}
-		produced = append(produced, turn)
 		if !a.mustRunTools(turn) {
 			return produced, nil
 		}
 		results, err := a.runTools(ctx, turn.ToolCalls)
+		produced = append(produced, results...)
 		if err != nil {
 			return produced, err
 		}
-		produced = append(produced, results...)
 		if err := continueWith(&params, resp, results); err != nil {
 			return produced, err
 		}
@@ -206,13 +235,7 @@ func (a *agent) Invoke(ctx context.Context, in []fugue.Message) ([]fugue.Message
 	return produced, &fugue.ToolLoopError{Steps: a.cfg.maxSteps}
 }
 
-// Stream is Invoke with a frame per server event. Each frame's Delta holds
-// every message produced so far, across tool turns; only the last frame of the
-// last turn has Done=true. Nothing is emitted while tools run.
-//
-// If you run tools yourself, wait for the frame with Done=true. Until then the
-// Arguments of a ToolCall may be cut-off JSON, or {} in place of what the model
-// has yet to write or never finished.
+// Stream is Invoke with frames as the reply arrives. New describes them.
 func (a *agent) Stream(ctx context.Context, in []fugue.Message) iter.Seq2[fugue.Event[[]fugue.Message], error] {
 	return func(yield func(fugue.Event[[]fugue.Message], error) bool) {
 		fail := func(err error) { yield(fugue.Event[[]fugue.Message]{}, err) }
@@ -245,11 +268,14 @@ func (a *agent) Stream(ctx context.Context, in []fugue.Message) iter.Seq2[fugue.
 				return
 			}
 			results, err := a.runTools(ctx, turn.ToolCalls)
+			produced = append(slices.Clip(produced), results...)
+			if !yield(fugue.Event[[]fugue.Message]{Delta: produced}, nil) {
+				return
+			}
 			if err != nil {
 				fail(err)
 				return
 			}
-			produced = append(slices.Clip(produced), results...)
 			if err := continueWith(&params, resp, results); err != nil {
 				fail(err)
 				return
@@ -322,7 +348,8 @@ func isCut(b sdk.ContentBlockUnion) bool {
 }
 
 // finishTurn reports a complete response to the hook and translates it,
-// refusing the ones that must not be acted on. cut is as streamTurn returns it.
+// refusing the ones that must not be acted on. A cut-off reply comes with its
+// error, unless it holds tool calls. cut is as streamTurn returns it.
 func (a *agent) finishTurn(ctx context.Context, resp *sdk.Message, cut bool) (fugue.Message, error) {
 	if a.cfg.onResponse != nil {
 		a.cfg.onResponse(ctx, resp)
@@ -337,9 +364,13 @@ func (a *agent) finishTurn(ctx context.Context, resp *sdk.Message, cut bool) (fu
 	// Any other stop reason (max_tokens above all) means the model was cut off,
 	// and the arguments it had written so far may be truncated.
 	if len(turn.ToolCalls) > 0 && (resp.StopReason != sdk.StopReasonToolUse || cut) {
-		return fugue.Message{}, fmt.Errorf("anthropic: the model stopped with %q before its tool calls were complete", resp.StopReason)
+		return fugue.Message{}, fmt.Errorf("%w: the model stopped with %q before its tool calls were complete", ErrIncomplete, resp.StopReason)
 	}
-	return turn, nil
+	switch resp.StopReason {
+	case sdk.StopReasonEndTurn, sdk.StopReasonStopSequence, sdk.StopReasonToolUse:
+		return turn, nil
+	}
+	return turn, fmt.Errorf("%w: the model stopped with %q", ErrIncomplete, resp.StopReason)
 }
 
 // mustRunTools reports whether turn calls tools that are this agent's to run.

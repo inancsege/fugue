@@ -26,7 +26,8 @@ func show(messages []fugue.Message) {
 	}
 }
 
-// Sequential returns the whole transcript, the input included.
+// Each agent sees the input and what the agents before it said. Like any agent,
+// Sequential returns only what is new: append it to the input to go on.
 func ExampleSequential() {
 	out, err := fugue.Sequential(say("1. Measure. 2. Cut."), say("Done.")).Invoke(context.Background(), ask("Build a shelf"))
 	if err != nil {
@@ -34,7 +35,6 @@ func ExampleSequential() {
 	}
 	show(out)
 	// Output:
-	// user: Build a shelf
 	// assistant: 1. Measure. 2. Cut.
 	// assistant: Done.
 }

@@ -87,10 +87,6 @@ func main() {
 		if ev.Done {
 			fmt.Printf("\n\n(%d pieces, first after %v, done after %v)\n",
 				pieces, first.Round(time.Millisecond), time.Since(start).Round(time.Millisecond))
-			// A reply that hit the token limit, for one, is not an error.
-			if stop := ev.Delta[len(ev.Delta)-1].Name; stop != "end_turn" && stop != "stop_sequence" {
-				log.Fatalf("the reply is incomplete: %s", stop)
-			}
 		}
 	}
 }

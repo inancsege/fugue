@@ -427,3 +427,56 @@ func TestRouteError_ErrorSurvivesNilErr(t *testing.T) {
 		}
 	}
 }
+
+func TestRouter_FinishedWorkSurvivesAFailure(t *testing.T) {
+	boom := errors.New("connection lost")
+	r := Router(func(context.Context, []Message) (string, error) { return "k", nil }, map[string]Agent{"k": halfway(boom)})
+	for method, got := range run(context.Background(), r, nil) {
+		if got.err != boom || texts(got.out) != "half" || got.done {
+			t.Errorf("%s = %q, done %v, %v; want %q and the agent's own error", method, texts(got.out), got.done, got.err, "half")
+		}
+	}
+}
+
+func TestRouter_StreamDecidesWhenIterated(t *testing.T) {
+	decided := false
+	r := Router(func(context.Context, []Message) (string, error) { decided = true; return "k", nil }, map[string]Agent{"k": say("a")})
+	stream := r.Stream(context.Background(), nil)
+	if decided {
+		t.Error("decide ran before anything was read from the stream")
+	}
+	for range stream {
+	}
+	if !decided {
+		t.Error("decide did not run")
+	}
+}
+
+// decide may itself be a call to a model, during which the deadline passes.
+func TestRouter_StartsNoAgentOnceCancelled(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		key       string
+		err, want error
+	}{
+		{"k", nil, context.Canceled},
+		{"", nil, context.Canceled}, // no choice made: not a route that is missing
+		{"", boom, boom},
+	} {
+		for _, method := range []string{"Invoke", "Stream"} {
+			ctx, cancel := context.WithCancel(context.Background())
+			ran := false
+			agent := AgentFunc(func(context.Context, []Message) ([]Message, error) { ran = true; return nil, nil })
+			r := Router(func(context.Context, []Message) (string, error) { cancel(); return tc.key, tc.err }, map[string]Agent{"k": agent})
+
+			got := runOne(ctx, method, r, nil)
+			var re *RouteError
+			if !errors.Is(got.err, tc.want) || errors.As(got.err, &re) != (tc.err != nil) {
+				t.Errorf("%s, decide = %q, %v: err = %v, want %v", method, tc.key, tc.err, got.err, tc.want)
+			}
+			if ran {
+				t.Errorf("%s: the agent ran", method)
+			}
+		}
+	}
+}
