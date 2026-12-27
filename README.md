@@ -70,12 +70,13 @@ A few decisions are locked. They shape everything that follows.
 pipeline := fugue.Sequential(planner, critic, executor)
 ```
 
-Each stage receives `input + every prior stage's output`. Returns the full transcript
-(`input + out_0 + out_1 + ...`). This is the framework's transcript-builder.
+Each stage receives `input + every prior stage's output`. Returns what the stages produced
+(`out_0 + out_1 + ...`), without the input. To carry on a conversation, append it:
+`history = append(history, out...)`.
 
-Nesting never repeats messages: `Sequential(x, Sequential(a, b))` gives the same transcript as
-`Sequential(x, a, b)`, and a `Sequential` inside `Parallel` contributes only what its stages
-produced.
+Every agent and combinator returns only new messages, so nesting never repeats any:
+`Sequential(x, Sequential(a, b))` gives the same as `Sequential(x, a, b)`, also with a wrapper of
+your own around the inner one.
 
 ### Parallel — fan out, collect outputs
 
@@ -84,11 +85,10 @@ ensemble := fugue.Parallel(claude1, claude2, claude3)
 ```
 
 All agents run concurrently against the same input. Returns `out_0 + out_1 + out_2` in
-agent-index order (deterministic regardless of completion timing). **No input prefix** —
-Sequential builds the transcript, Parallel produces the payload. Fail-fast: the first
+agent-index order (deterministic regardless of completion timing). Fail-fast: the first
 non-nil error cancels sibling contexts, and `Parallel` returns once every agent has stopped.
-With one agent, `Parallel(a)` runs `a` directly: its errors are not wrapped in `*StageError`,
-and its panics are not recovered.
+With one agent, `Parallel(a)` works like `Sequential(a)`: its panics are not recovered, and
+`Stream` passes its frames through.
 
 ### Router — dispatch to one agent based on input
 
@@ -133,14 +133,15 @@ For ad-hoc stages that don't need to be a named type:
 ```go
 logging := fugue.AgentFunc(func(ctx context.Context, in []fugue.Message) ([]fugue.Message, error) {
     log.Printf("sending %d msgs to next stage", len(in))
-    return nil, nil // emit nothing; transcript passes through unchanged
+    return nil, nil // emit nothing; the next stage sees the same messages
 })
 
 pipeline := fugue.Sequential(logging, claude)
 ```
 
-Mirrors `http.HandlerFunc`. `Stream` lifts `Invoke` into a single `Done=true` frame; implement
-the `Agent` interface directly when you need real per-token streaming.
+Mirrors `http.HandlerFunc`. `Stream` lifts `Invoke` into a single `Done=true` frame (after a failure,
+into one with `Done=false` for what it returned, if anything, then the error); implement the `Agent` interface
+directly when you need real per-token streaming.
 
 ## Tools
 
@@ -196,7 +197,10 @@ for its zero value, is described by its Go type; make sure it accepts that. So i
 a tool's input type itself, always: if yours reads something else, as
 `structpb.Struct` does, put it in a field or use `RawTool`.
 
-Embedded structs are flattened into the parent, as `encoding/json` does.
+Embedded structs are flattened into the parent, as `encoding/json` does. Don't embed
+a type that has an `UnmarshalJSON` or `UnmarshalText`: Go would use it for the whole
+struct, which can leave fields empty. Give the type a field with a name, or the struct an
+`UnmarshalJSON` of its own.
 
 Tags:
 - `json:"name,omitempty"` — wire name; `omitempty`, `omitzero` or `*T` marks not-required.
@@ -204,8 +208,9 @@ Tags:
 - `fugueEnum:"a,b,c"` — string enum (only on `string` fields). Calls with another value are refused.
 
 Unsupported types (channels, functions, `any`, `time.Time`, recursive structs,
-non-string map keys) panic at `fugue.Tool(...)` construction with a message
-including the field path — these are programming bugs, not runtime errors.
+non-string map keys) and structs with fields that would stay empty as just described panic at
+`fugue.Tool(...)` construction with a message that names the field, or says what is
+wrong with the input type — these are programming bugs, not runtime errors.
 
 ### Errors and the loop
 
@@ -213,10 +218,12 @@ including the field path — these are programming bugs, not runtime errors.
   the model as `tool_result{is_error: true}` so it can retry, route, or
   apologize. Tool panics are recovered with the same treatment, and their stack
   is logged through `log/slog`.
-- A call that lacks a required top-level argument is answered the same way,
-  without running the tool. Null counts as lacking, except where the schema is
-  `{}`, and so does an empty string that the argument's enum does not list. An
-  input type with its own `UnmarshalJSON` decides for itself what it requires.
+- A call that lacks a required argument, however deep, is answered the same way,
+  without running the tool. Null counts as lacking, also in a list or map, except
+  where the schema is `{}`, and so does an empty string that the argument's enum
+  does not list. An argument or map key given more than once is refused too. What
+  is inside a type with its own `UnmarshalJSON` is left to that type, and a
+  `RawTool` has to check its arguments itself.
 - So is a call with a value that an enum in the tool's schema does not list,
   however deep in the arguments. An empty string passes this check. A string
   type with its own `UnmarshalText` or `UnmarshalJSON` decides for itself, and so
@@ -257,8 +264,7 @@ holds the stage's complete output as of that frame, not a per-token diff. The
 final frame has `Done == true`. When `err` is non-nil, ignore `Delta`.
 
 [`anthropic/examples/streaming`](anthropic/examples/streaming/main.go) prints
-only the new text of each frame of an agent's reply. To do the same with a
-`Sequential`, use `ev.Delta[len(in):]`, because its frames begin with the input.
+only the new text of each frame.
 
 For mid-stream cancel — e.g. abort as soon as a stop word appears — use
 `iter.Pull2` to drive the iterator manually; calling the returned `stop` is
@@ -275,7 +281,7 @@ for {
     if err != nil {
         return err
     }
-    if shouldStop(ev.Delta[len(in):]) { // a Sequential's frames begin with the input
+    if shouldStop(ev.Delta) {
         return nil // defer stop() releases the upstream stream
     }
 }
@@ -283,17 +289,18 @@ for {
 
 The combinators preserve streaming contracts in different ways:
 
-- **Sequential** emits a frame for each frame of each stage. Every `Delta` is
-  the transcript so far, and only the very last frame of the final stage
-  carries `Done=true`. That frame equals what `Invoke` returns.
+- **Sequential** emits a frame for each frame of each stage. Every `Delta` holds
+  what all stages produced so far, and only the very last frame of the final
+  stage carries `Done=true`. That frame equals what `Invoke` returns.
 - **Router** forwards the chosen agent's frames verbatim — full per-token
   streaming through the router. `decide` runs lazily on the consumer's first
   iteration.
-- **Parallel** is buffered: it runs `Invoke` then emits one terminal frame.
+- **Parallel** is buffered: it runs `Invoke` then emits one terminal frame, or
+  after a failure one with what the agents returned, if anything, and then the error.
   Frames do not interleave (the order-preserving contract makes that
   impossible without per-frame agent identification). The exception is one
-  agent: `Parallel(a)` runs `a` directly, so its frames pass through as they
-  arrive.
+  agent: `Parallel(a)` works like `Sequential(a)`, so its frames pass through
+  as they arrive.
 
 ## Running in production
 
@@ -312,8 +319,8 @@ The combinators preserve streaming contracts in different ways:
   `option.WithoutEnvironmentDefaults()`. Otherwise that profile's host can receive the key and the
   conversation, and an `ANTHROPIC_AUTH_TOKEN` can be sent along with the key. With that option, the
   client ignores `ANTHROPIC_BASE_URL` too: use `option.WithBaseURL` instead.
-- **Track cost.** `anthropic.WithOnResponse` is called with every complete API response, including
-  each turn of a tool loop. Cached tokens are counted apart from `InputTokens`:
+- **Track cost.** `anthropic.WithOnResponse` is called with every API response that arrived whole:
+  each turn of a tool loop, refusals, and replies that hit a limit. Cached tokens are counted apart from `InputTokens`:
 
   ```go
   anthropic.WithOnResponse(func(ctx context.Context, r *sdk.Message) {
@@ -329,10 +336,18 @@ The combinators preserve streaming contracts in different ways:
   `option.WithOpenTelemetryTracesContentMode` on a client passed to `anthropic.WithClient`. Such a
   client also sends trace context and baggage to the API if your program registers a propagator,
   unless you add `option.WithOpenTelemetryPropagation(false)`; the agent's own client never does.
-- **Check for cut-off replies.** A reply without tool calls that hit `WithMaxTokens` (default 16000,
-  thinking included) is returned without an error, with `Message.Name == "max_tokens"`. Treat any
-  name but `end_turn`, `stop_sequence` and `tool_use` as an incomplete reply;
-  `model_context_window_exceeded` is another.
+- **Cut-off replies are errors.** A reply that hit `WithMaxTokens` (default 16000, thinking included)
+  or the end of the context window fails with `anthropic.ErrIncomplete`, so the next stage never
+  works on half an answer. If part of an answer is of use to you, take it from the messages that
+  `Invoke` returns along with the error. A cut-off reply with tool calls is not among them.
+- **Keep what was done before a failure.** `Invoke` returns the messages produced before an error
+  along with it, results of finished tools included. Store them before you retry, or a tool with
+  effects may run twice. When streaming, they are in the last frame before the error, which can
+  also end with a reply that was still arriving. Leave that reply out if it has tool calls, whose
+  arguments may be cut off in the middle, or if the error is `anthropic.ErrRefusal`.
+- **Cancelling stops a pipeline.** Once `ctx` is done, no further agent is started. One that is
+  already running has to watch `ctx` itself, as the Claude agents do: they start no further tool, and
+  return a result that says so for each call they did not run.
 - **Refusals are errors.** If the model declines, the agent fails with `anthropic.ErrRefusal`, so a
   pipeline stops instead of passing nothing on. A stream cut off mid-reply fails for the same
   reason, with `io.ErrUnexpectedEOF` or the connection's own error.
@@ -365,12 +380,14 @@ the providers you actually use.
 ## Errors
 
 - **`*StageError`** for ordered-combinator failures (`Sequential`, `Parallel`). Carries the
-  failing stage's index and partial state.
+  failing stage's index and the messages it was given.
 - **`*RouteError`** for routing-layer failures (`Router` — `decide` errored, or returned an
   unknown key). Carries the failing key.
 - **`*ToolLoopError`** when a tool-use loop exceeds its step budget. Carries the
   step count.
-- **`anthropic.ErrRefusal`** when the model declines a request. Match it with `errors.Is`.
+- **`anthropic.ErrRefusal`** when the model declines a request, and **`anthropic.ErrIncomplete`**
+  when it stopped before its reply was complete, at a token limit for example. Match them with
+  `errors.Is`.
 
 The three typed errors work with `errors.As` to recover their values; `*StageError` and `*RouteError` also implement `Unwrap` (`*ToolLoopError` does not — there is no underlying cause).
 
