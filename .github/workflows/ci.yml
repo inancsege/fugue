@@ -38,6 +38,12 @@ jobs:
           cache-dependency-path: ${{ matrix.module }}/go.mod
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      # Looking up a method by a name the linker can't tell makes it keep all
+      # exported methods, which would double the size of a program with a Tool.
+      - if: matrix.module == 'anthropic'
+        run: |
+          go build -ldflags=-dumpdep -o /dev/null ./examples/tools-basic > deps.txt 2>&1 || { tail deps.txt; exit 1; }
+          ! grep 'inancsege/fugue.*<ReflectMethod>' deps.txt
 
   lint:
     runs-on: ubuntu-latest

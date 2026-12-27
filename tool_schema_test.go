@@ -532,6 +532,11 @@ func TestTool_SchemaAgreesWithEncodingJSON(t *testing.T) {
 	roundTrip(t, "quoted json.Number", struct {
 		N json.Number `json:",string"`
 	}{"12"})
+	n := new(int)
+	roundTrip(t, "string option behind two pointers", struct {
+		//lint:ignore SA5008 encoding/json does not heed the option here
+		N **int `json:",string"`
+	}{&n})
 	roundTrip(t, "wraps time.Time", struct{ At stamp }{stamp{at}})
 	roundTrip(t, "own decoder only", struct{ D defaults }{defaults{3}})
 	roundTrip(t, "tagged name beats untagged", struct {
